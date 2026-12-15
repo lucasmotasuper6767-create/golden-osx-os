@@ -41,7 +41,23 @@ apply_once() {
         fi
     fi
 
-    # 2. Enforce Intel RAPL Package PL1 / PL2 (in microwatts)
+    # 1b. Raise Lenovo ThinkPad EC temperature throttle offset (MSR 0x1A2 bits 29:24)
+    # Lenovo EC often forces 20C offset (throttling at 80C during 3D/GPU+CPU loads!).
+    # Setting offset=5 raises trip point safely to 95C (matching Windows ThrottleStop).
+    if command -v rdmsr >/dev/null 2>&1 && command -v wrmsr >/dev/null 2>&1; then
+        local t_hex
+        t_hex=$(rdmsr -p 0 -x 0x1a2 2>/dev/null || true)
+        if [ -n "$t_hex" ]; then
+            local t_val=$((16#$t_hex))
+            local cur_off=$(( (t_val >> 24) & 0x3f ))
+            if [ "$cur_off" -gt 5 ]; then
+                local new_t=$(( (t_val & ~(0x3f << 24)) | (5 << 24) ))
+                wrmsr -a 0x1a2 "$(printf '0x%x' "$new_t")" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    # 2. Enforce Intel RAPL Package PL1 / PL2 (in microwatts) + MSR 0x610 fallback
     local pl1_uw=$((PL1_WATTS * 1000000))
     local pl2_uw=$((PL2_WATTS * 1000000))
     for rapl in /sys/class/powercap/intel-rapl:0 /sys/class/powercap/intel-rapl-mmio:0; do
@@ -52,6 +68,24 @@ apply_once() {
         [ -w "$rapl/constraint_1_power_limit_uw" ] && echo "$pl2_uw" > "$rapl/constraint_1_power_limit_uw" 2>/dev/null || true
         [ -w "$rapl/constraint_1_time_window_us" ] && echo 2440 > "$rapl/constraint_1_time_window_us" 2>/dev/null || true
     done
+    # Also enforce PL1/PL2 directly via MSR 0x610 (1/8W units on Intel Core 8th gen) in case Lenovo EC overrides sysfs
+    if command -v rdmsr >/dev/null 2>&1 && command -v wrmsr >/dev/null 2>&1; then
+        local pu_hex pl_hex
+        pu_hex=$(rdmsr -p 0 -x 0x606 2>/dev/null || true)
+        pl_hex=$(rdmsr -p 0 -x 0x610 2>/dev/null || true)
+        if [ -n "$pu_hex" ] && [ -n "$pl_hex" ]; then
+            local p_shift=$(( 16#$pu_hex & 0xf ))
+            local p_unit=$(( 1 << p_shift ))
+            local pl1_raw=$(( PL1_WATTS * p_unit ))
+            local pl2_raw=$(( PL2_WATTS * p_unit ))
+            # Keep upper lock/window bits, update PL1 (bits 14:0 + enable bit 15) and PL2 (bits 46:32 + enable bit 47)
+            local cur_pl=$((16#$pl_hex))
+            if [ $(( (cur_pl >> 63) & 1 )) -eq 0 ]; then
+                local new_pl=$(( (cur_pl & ~0x0000ffff0000ffff) | (pl1_raw & 0x7fff) | (1 << 15) | ((pl2_raw & 0x7fff) << 32) | (1 << 47) ))
+                wrmsr -p 0 0x610 "$(printf '0x%x' "$new_pl")" 2>/dev/null || true
+            fi
+        fi
+    fi
 
     # 3. CPU Governor & Intel SpeedShift EPP
     for cpu in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do

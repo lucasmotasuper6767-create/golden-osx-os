@@ -356,30 +356,32 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
         stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
 
     # Persistent shader/pipeline cache on SSD next to disk.qcow2 (eliminates stutter on Live USB!)
-    # CRITICAL: reims-vgpu-vulkan reads $HOME/.cache/reims-vgpu-vulkan (NOT XDG_CACHE_HOME!),
-    # so we symlink ~/.cache/reims-vgpu-vulkan directly onto the SSD cache folder!
+    # CRITICAL: metal2vulkan-runtime & reims-vgpu-vulkan write their 36 MB pipeline caches into
+    # subdirectories under $HOME/.cache (NOT XDG_CACHE_HOME!). Symlink ALL of ~/.cache onto SSD!
     cache_root = disk.parent / '.golden-cache'
+    home_cache_dst = cache_root / 'home-cache'
     mesa_cache = cache_root / 'mesa'
-    rvg_cache = cache_root / 'reims-vgpu-vulkan'
     try:
+        home_cache_dst.mkdir(parents=True, exist_ok=True)
         mesa_cache.mkdir(parents=True, exist_ok=True)
-        rvg_cache.mkdir(parents=True, exist_ok=True)
         home_cache = Path.home() / '.cache'
-        home_cache.mkdir(parents=True, exist_ok=True)
-        rvg_link = home_cache / 'reims-vgpu-vulkan'
-        if rvg_link.is_symlink():
-            if rvg_link.resolve() != rvg_cache.resolve():
-                rvg_link.unlink()
-                rvg_link.symlink_to(rvg_cache)
-        elif rvg_link.is_dir():
-            for item in rvg_link.iterdir():
-                dst = rvg_cache / item.name
+        if home_cache.is_symlink():
+            if home_cache.resolve() != home_cache_dst.resolve():
+                home_cache.unlink()
+                home_cache.symlink_to(home_cache_dst)
+        elif home_cache.is_dir():
+            for item in list(home_cache.iterdir()):
+                dst = home_cache_dst / item.name
                 if not dst.exists():
-                    shutil.move(str(item), str(dst))
-            shutil.rmtree(rvg_link, ignore_errors=True)
-            rvg_link.symlink_to(rvg_cache)
-        elif not rvg_link.exists():
-            rvg_link.symlink_to(rvg_cache)
+                    try:
+                        shutil.move(str(item), str(dst))
+                    except OSError:
+                        pass
+            shutil.rmtree(home_cache, ignore_errors=True)
+            if not home_cache.exists():
+                home_cache.symlink_to(home_cache_dst)
+        elif not home_cache.exists():
+            home_cache.symlink_to(home_cache_dst)
         use_persistent_cache = True
     except OSError:
         use_persistent_cache = False
@@ -476,8 +478,35 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     env.pop('SDL_VIDEO_DRIVER', None)
 
     run_cmd = (['ionice', '-c', '2', '-n', '0'] + cmd) if shutil.which('ionice') else cmd
-    with stderr_log.open('wb') as ferr:
-        rc = subprocess.run(run_cmd, env=env, stderr=ferr).returncode
+    # Background telemetry logger (CPU MHz, iGPU MHz, Temp, Free RAM every 10s) to catch any thermal/TDP/RAM drops!
+    telem_proc = None
+    try:
+        telem_file = disk.parent / 'golden-last-telemetry.log'
+        telem_script = (
+            f'exec > "{telem_file}" 2>&1; '
+            'echo "=== GoldenOSX-OS Telemetry ==="; '
+            'vulkaninfo --summary 2>/dev/null | grep -E "driverName|driverInfo|deviceName|apiVersion" || true; '
+            'mount | grep golden-scan || true; '
+            'while true; do '
+            '  ts=$(date +%H:%M:%S); '
+            '  cpu=$(awk "{printf \\"%d\\", \\$1/1000}" /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0); '
+            '  gpu=$(cat /sys/class/drm/card*/gt_act_freq_mhz 2>/dev/null | head -n1 || echo 0); '
+            '  temp=$(awk "{printf \\"%d\\", \\$1/1000}" /sys/class/thermal/thermal_zone*/temp 2>/dev/null | head -n1 || echo 0); '
+            '  avail=$(awk "/MemAvailable:/ {printf \\"%d\\", \\$2/1024}" /proc/meminfo 2>/dev/null || echo 0); '
+            '  echo "$ts CPU=${cpu}MHz iGPU=${gpu}MHz Temp=${temp}C MemAvail=${avail}MB"; '
+            '  sleep 10; '
+            'done'
+        )
+        telem_proc = subprocess.Popen(['/bin/bash', '-c', telem_script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        telem_proc = None
+
+    try:
+        with stderr_log.open('wb') as ferr:
+            rc = subprocess.run(run_cmd, env=env, stderr=ferr).returncode
+    finally:
+        if telem_proc is not None:
+            telem_proc.terminate()
 
     if rc != 0:
         saved = _save_error_report(vm, stderr_log, cmd, rc)
