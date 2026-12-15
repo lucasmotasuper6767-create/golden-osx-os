@@ -37,20 +37,27 @@ deb http://deb.debian.org/debian-security trixie-security main contrib non-free 
 deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
 EOF
 
-echo "=== [3/7] Adding XanMod MAIN repository (Linux 7.3+ >= 7.2 for reims-vgpu) ==="
+echo "=== [3/7] Configuring official Debian Linux 7.3+ kernel (sid pin >= 7.2 for reims-vgpu) ==="
 chroot "$CHROOT" /bin/bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release
 
-mkdir -p /etc/apt/keyrings
-curl -fsSL https://dl.xanmod.org/archive.key | gpg --dearmor -o /etc/apt/keyrings/xanmod-archive-keyring.gpg
-echo "deb [signed-by=/etc/apt/keyrings/xanmod-archive-keyring.gpg] http://deb.xanmod.org releases main" > /etc/apt/sources.list.d/xanmod-release.list
+# Pin Debian sid at low priority (100) so only linux-image-amd64 (Linux 7.3.8+ >= 7.2) comes from sid
+cat > /etc/apt/sources.list.d/debian-sid-kernel.list << "SID"
+deb http://deb.debian.org/debian sid main contrib non-free non-free-firmware
+SID
+
+cat > /etc/apt/preferences.d/99-sid-kernel << "PIN"
+Package: *
+Pin: release a=unstable
+Pin-Priority: 100
+PIN
+
 apt-get update
 
-echo "Installing XanMod MAIN x64v3 kernel (Linux 7.3+) + minimal Wayland/KVM/Vulkan stack..."
+echo "Installing official Debian Linux 7.3+ kernel + minimal Wayland/KVM/Vulkan stack..."
+apt-get install -y --no-install-recommends -t unstable linux-image-amd64
+
 apt-get install -y --no-install-recommends \
-    linux-xanmod-x64v3 \
     live-boot \
     systemd-sysv initramfs-tools \
     firmware-linux-free firmware-iwlwifi firmware-misc-nonfree intel-microcode \
@@ -61,7 +68,7 @@ apt-get install -y --no-install-recommends \
     pipewire pipewire-pulse wireplumber libpipewire-0.3-0 libpulse0 libasound2t64 \
     network-manager wpasupplicant rfkill \
     ntfs-3g dosfstools e2fsprogs parted gdisk rsync \
-    msr-tools zram-tools sudo curl tar xz-utils python3 \
+    msr-tools zram-tools sudo curl ca-certificates tar xz-utils python3 \
     grub-efi-amd64 grub-efi-amd64-bin efibootmgr \
     ovmf pciutils usbutils iproute2 kmod procps htop nano
 

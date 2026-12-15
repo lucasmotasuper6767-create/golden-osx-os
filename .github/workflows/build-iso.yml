@@ -7,6 +7,11 @@ on:
         description: 'Fast OTA update only (skips ISO rebuild, publishes golden-osx-ota.tar.gz in ~15s)'
         type: boolean
         default: false
+      engine_run_id:
+        description: 'Optional: reuse golden-osx-engine-linux-x64 artifact from a previous workflow run ID (saves ~17 min!)'
+        type: string
+        required: false
+        default: ''
       publish_release:
         description: 'Publish ISO and OTA bundle to GitHub Releases'
         type: boolean
@@ -40,7 +45,7 @@ jobs:
           path: dist/golden-osx-ota.tar.gz*
 
   build-engine-linux:
-    if: ${{ !inputs.ota_only }}
+    if: ${{ !inputs.ota_only && inputs.engine_run_id == '' }}
     runs-on: ubuntu-latest
     container:
       image: debian:trixie
@@ -63,26 +68,38 @@ jobs:
           retention-days: 14
 
   build-iso:
-    if: ${{ !inputs.ota_only }}
     needs: [build-engine-linux]
+    if: ${{ always() && !inputs.ota_only && (needs.build-engine-linux.result == 'success' || (needs.build-engine-linux.result == 'skipped' && inputs.engine_run_id != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Checkout GoldenOSX-OS
         uses: actions/checkout@v4
 
-      - name: Download compiled Linux Engine
+      - name: Download compiled Linux Engine (from current run)
+        if: ${{ inputs.engine_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: golden-osx-engine-linux-x64
           path: artifacts/engine
+
+      - name: Download compiled Linux Engine (from previous run ID)
+        if: ${{ inputs.engine_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p artifacts/engine
+          gh run download "${{ inputs.engine_run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name golden-osx-engine-linux-x64 \
+            --dir artifacts/engine
 
       - name: Free runner disk space for SquashFS + ISO
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Build GoldenOSX-OS UEFI Live ISO (Debian Trixie + XanMod Linux 7.3+)
+      - name: Build GoldenOSX-OS UEFI Live ISO (Debian Trixie + Linux 7.3+)
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
