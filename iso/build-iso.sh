@@ -48,7 +48,7 @@ apt-get install -y --no-install-recommends \
     systemd-sysv initramfs-tools \
     dbus dbus-user-session libpam-systemd seatd polkitd \
     firmware-linux-free firmware-iwlwifi firmware-intel-graphics firmware-misc-nonfree intel-microcode wireless-regdb \
-    cage foot fonts-dejavu-core xkb-data \
+    cage foot xwayland fonts-dejavu-core xkb-data \
     mesa-vulkan-drivers libvulkan1 vulkan-tools libegl1 libgbm1 libgl1 libdrm2 \
     libva2 libva-drm2 intel-media-va-driver i965-va-driver \
     libwayland-client0 libwayland-cursor0 libwayland-egl1 libdecor-0-0 libdecor-0-plugin-1-gtk \
@@ -98,6 +98,16 @@ EOF
 
 mkdir -p "$CHROOT/opt/golden-osx/engine" "$CHROOT/var/lib/golden-osx/vms" "$CHROOT/var/lib/golden-osx/logs"
 tar -xzf "$ENGINE_TAR" -C "$CHROOT/opt/golden-osx/engine"
+
+# Ensure ReimsGraphics.rom is ALWAYS present and non-empty inside the ISO!
+ROM_DST="$CHROOT/opt/golden-osx/engine/share/reims/ReimsGraphics.rom"
+if [ ! -s "$ROM_DST" ]; then
+    echo "Fetching prebuilt ReimsGraphics.rom from tqmane/reims-vgpu..."
+    mkdir -p "$(dirname "$ROM_DST")"
+    curl -fsSL "https://raw.githubusercontent.com/tqmane/reims-vgpu/000f4824e0b0d02b5a286965df8892234c9fb89e/firmware/prebuilt/ReimsGraphics.rom" -o "$ROM_DST"
+fi
+test -s "$ROM_DST" || { echo "ERROR: ReimsGraphics.rom missing or empty!" >&2; exit 1; }
+ls -lh "$ROM_DST"
 
 chroot "$CHROOT" /bin/bash -euo pipefail -c '
 echo "golden-osx" > /etc/hostname
@@ -155,7 +165,8 @@ for bin in /opt/golden-osx/engine/bin/qemu-system-x86_64 /opt/golden-osx/engine/
     fi
 done
 /opt/golden-osx/engine/bin/qemu-system-x86_64 -device help | grep -q '"reims-graphics-pci"'
-echo "[OK] Verified zero missing shared libraries & reims-graphics-pci works inside chroot!"
+test -s /opt/golden-osx/engine/share/reims/ReimsGraphics.rom
+echo "[OK] Verified zero missing shared libraries, ReimsGraphics.rom, & reims-graphics-pci works inside chroot!"
 
 # Regenerate initramfs & clean apt caches to keep ISO super compact
 update-initramfs -u -k all

@@ -78,6 +78,10 @@ apply_update() {
     sudo systemctl restart golden-throttle.service 2>/dev/null || true
     echo ""
     echo "  [SUCESSO] GoldenOSX-OS atualizado para v${remote_ver}!"
+    if [ -d /run/live/medium ] || [ -d /lib/live/mount/medium ]; then
+        echo "  [NOTA LIVE USB] No pendrive Live, esta atualizacao fica na RAM nesta sessao."
+        echo "                  Para salvar permanentemente, instale no SSD ([6]) ou grave a ISO v${remote_ver}."
+    fi
     echo "  Reiniciando painel..."
     sleep 1.5
     return 0

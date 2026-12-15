@@ -7,9 +7,13 @@ for mod in kvm kvm_intel kvm_amd udmabuf msr zram; do
     modprobe "$mod" 2>/dev/null || true
 done
 
-# 2. Ensure /dev/udmabuf and /dev/kvm permissions
-[ -e /dev/udmabuf ] && chmod 660 /dev/udmabuf && chgrp video /dev/udmabuf 2>/dev/null || true
-[ -e /dev/kvm ] && chmod 660 /dev/kvm && chgrp kvm /dev/kvm 2>/dev/null || true
+# 2. Ensure /dev/udmabuf and /dev/kvm permissions (accessible to golden user unconditionally)
+[ -e /dev/udmabuf ] && chmod 666 /dev/udmabuf 2>/dev/null || true
+[ -e /dev/kvm ] && chmod 666 /dev/kvm 2>/dev/null || true
+
+# 2b. Raise udmabuf list_limit & size_limit_mb for large zero-copy guest RAM imports (reims-vgpu)
+[ -w /sys/module/udmabuf/parameters/list_limit ] && echo 16384 > /sys/module/udmabuf/parameters/list_limit 2>/dev/null || true
+[ -w /sys/module/udmabuf/parameters/size_limit_mb ] && echo 2048 > /sys/module/udmabuf/parameters/size_limit_mb 2>/dev/null || true
 
 # 3. Configure MGLRU min_ttl_ms (recommended by reims-vgpu to protect guest/VRAM pages)
 if [ -w /sys/kernel/mm/lru_gen/min_ttl_ms ]; then

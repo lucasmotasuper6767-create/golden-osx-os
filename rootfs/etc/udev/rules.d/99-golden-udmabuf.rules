@@ -1,4 +1,4 @@
-# Allow video/kvm users direct access to /dev/udmabuf (zero-copy reims-vgpu) and /dev/kvm
-KERNEL=="udmabuf", GROUP="video", MODE="0660"
-KERNEL=="kvm", GROUP="kvm", MODE="0660"
+# Allow direct access to /dev/udmabuf (zero-copy reims-vgpu) and /dev/kvm
+KERNEL=="udmabuf", GROUP="video", MODE="0666"
+KERNEL=="kvm", GROUP="kvm", MODE="0666"
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", GROUP="plugdev", MODE="0664"

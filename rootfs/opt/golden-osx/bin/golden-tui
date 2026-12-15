@@ -15,9 +15,10 @@ from pathlib import Path
 
 BASE_DIR = Path('/opt/golden-osx')
 ENGINE_DIR = BASE_DIR / 'engine'
-DATA_DIR = Path('/var/lib/golden-osx')
-VMS_DIR = DATA_DIR / 'vms'
-LOGS_DIR = DATA_DIR / 'logs'
+USER_CFG_DIR = Path.home() / '.config' / 'golden-osx'
+VMS_DIR = USER_CFG_DIR / 'vms'
+LEGACY_VMS_DIR = Path('/var/lib/golden-osx/vms')
+LOGS_DIR = USER_CFG_DIR / 'logs'
 VERSION_FILE = BASE_DIR / 'VERSION'
 THROTTLE_CONF = Path('/etc/golden-osx/throttle.conf')
 APPLE_OSK = 'ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc'
@@ -31,7 +32,11 @@ def get_version() -> str:
     try:
         return VERSION_FILE.read_text(encoding='utf-8').strip()
     except OSError:
-        return '1.0.0'
+        return '1.1.0'
+
+
+def is_live_usb() -> bool:
+    return Path('/run/live/medium').exists() or Path('/lib/live/mount/medium').exists()
 
 
 def get_mem_info_mb() -> tuple[int, int]:
@@ -128,8 +133,9 @@ def locate_reims_rom() -> Path | None:
     for cand in (
         ENGINE_DIR / 'share' / 'reims' / 'ReimsGraphics.rom',
         ENGINE_DIR / 'share' / 'reims-vgpu' / 'ReimsGraphics.rom',
+        Path('/opt/golden-osx/share/reims/ReimsGraphics.rom'),
     ):
-        if cand.is_file():
+        if cand.is_file() and cand.stat().st_size > 0:
             return cand
     return None
 
@@ -142,13 +148,16 @@ def header(subtitle: str = '') -> None:
     k_ok, k_rel = kernel_ge_72()
     kvm_ok = Path('/dev/kvm').exists()
     dma_ok = Path('/dev/udmabuf').exists()
+    rom_ok = locate_reims_rom() is not None
+    w_ok = bool(os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY'))
     net = get_net_status()
+    mode_tag = 'LIVE USB' if is_live_usb() else 'SSD'
 
-    print('\033[36m' + '=' * 76 + '\033[0m')
-    print(f'\033[1;37m  GoldenOSX-OS v{ver}  |  Debian + cage + KVM + reims-vgpu (Vulkan 60 FPS)\033[0m')
+    print('\033[36m' + '=' * 78 + '\033[0m')
+    print(f'\033[1;37m  GoldenOSX-OS v{ver} [{mode_tag}]  |  Debian + cage + KVM + reims-vgpu (Vulkan)\033[0m')
     if subtitle:
         print(f'\033[33m  {subtitle}\033[0m')
-    print('\033[36m' + '=' * 76 + '\033[0m')
+    print('\033[36m' + '=' * 78 + '\033[0m')
     print(
         f'  RAM: \033[32m{avail} MB livres\033[0m / {tot} MB   |  '
         f'CPU: {mhz} ({temp})   |  Rede: {net}'
@@ -156,32 +165,119 @@ def header(subtitle: str = '') -> None:
     print(
         f'  Kernel: {"\033[32m" if k_ok else "\033[31m"}{k_rel}\033[0m  |  '
         f'KVM: {"\033[32mOK\033[0m" if kvm_ok else "\033[31mOFF\033[0m"}  |  '
-        f'udmabuf: {"\033[32mOK\033[0m" if dma_ok else "\033[33mOFF\033[0m"}'
+        f'udmabuf: {"\033[32mOK\033[0m" if dma_ok else "\033[33mOFF\033[0m"}  |  '
+        f'ROM: {"\033[32mOK\033[0m" if rom_ok else "\033[31mNO\033[0m"}  |  '
+        f'Tela: {"\033[32mOK\033[0m" if w_ok else "\033[31mTTY\033[0m"}'
     )
-    print('\033[90m' + '-' * 76 + '\033[0m')
+    print('\033[90m' + '-' * 78 + '\033[0m')
+
+
+def _ensure_dirs() -> None:
+    VMS_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _migrate_legacy_vms() -> None:
+    """Migrate any VM definitions from old /var/lib/golden-osx/vms into ~/.config/golden-osx/vms."""
+    if not LEGACY_VMS_DIR.is_dir():
+        return
+    _ensure_dirs()
+    for f in sorted(LEGACY_VMS_DIR.glob('*/vm.json')):
+        dst_dir = VMS_DIR / f.parent.name
+        dst_file = dst_dir / 'vm.json'
+        if not dst_file.is_file():
+            try:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, dst_file)
+                ovmf = f.parent / 'ovmf_vars.fd'
+                if ovmf.is_file() and not (dst_dir / 'ovmf_vars.fd').is_file():
+                    shutil.copy2(ovmf, dst_dir / 'ovmf_vars.fd')
+            except Exception:
+                pass
 
 
 def load_vms() -> list[dict]:
-    VMS_DIR.mkdir(parents=True, exist_ok=True)
-    out = []
-    for f in sorted(VMS_DIR.glob('*/vm.json')):
-        try:
-            d = json.loads(f.read_text(encoding='utf-8'))
-            d['_dir'] = str(f.parent)
-            out.append(d)
-        except Exception:
-            pass
+    _ensure_dirs()
+    _migrate_legacy_vms()
+    out: list[dict] = []
+    seen_ids: set[int] = set()
+    for base in (VMS_DIR, LEGACY_VMS_DIR):
+        if not base.is_dir():
+            continue
+        for f in sorted(base.glob('*/vm.json')):
+            try:
+                d = json.loads(f.read_text(encoding='utf-8'))
+                vid = int(d.get('id', 0))
+                if vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+                d['_dir'] = str(f.parent)
+                out.append(d)
+            except Exception as exc:
+                print(f'  \033[33m[AVISO] Falha ao ler {f}: {exc}\033[0m')
+    out.sort(key=lambda x: int(x.get('id', 0)))
     return out
 
 
 def save_vm(meta: dict) -> None:
+    _ensure_dirs()
     d = Path(meta['_dir'])
     d.mkdir(parents=True, exist_ok=True)
     clean = {k: v for k, v in meta.items() if not k.startswith('_')}
-    (d / 'vm.json').write_text(json.dumps(clean, indent=2) + '\n', encoding='utf-8')
+    payload = json.dumps(clean, indent=2) + '\n'
+    target = d / 'vm.json'
+    tmp = d / 'vm.json.tmp'
+    tmp.write_text(payload, encoding='utf-8')
+    tmp.replace(target)
+
+    # Also drop a small mirror sidecar next to disk.qcow2 so Live USB reboots can recover settings!
+    disk_p = clean.get('disk_path')
+    if disk_p:
+        try:
+            sidecar = Path(disk_p).parent / '.golden-osx-vm.json'
+            sidecar.write_text(payload, encoding='utf-8')
+        except OSError:
+            pass
 
 
-def launch_vm(vm: dict) -> None:
+def _pick_audio_backend() -> str:
+    """Detect active PipeWire/PulseAudio socket; fallback cleanly to 'none' so QEMU never aborts."""
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    if (runtime / 'pipewire-0').exists():
+        return 'pipewire'
+    if (runtime / 'pulse' / 'native').exists():
+        return 'pa'
+    return 'none'
+
+
+def _save_error_report(vm: dict, stderr_log: Path, cmd: list[str], rc: int) -> Path | None:
+    """Copy full error diagnostics next to disk.qcow2 (if writable) so it survives Live USB reboot!"""
+    try:
+        disk = Path(vm.get('disk_path') or (Path(vm['_dir']) / 'disk.qcow2'))
+        out_file = disk.parent / 'golden-last-error.log'
+        vk = subprocess.run(['vulkaninfo', '--summary'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        uname = subprocess.run(['uname', '-a'], stdout=subprocess.PIPE, text=True).stdout.strip()
+        devs = subprocess.run(['ls', '-la', '/dev/kvm', '/dev/udmabuf', '/dev/dri'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        stderr_txt = stderr_log.read_text(encoding='utf-8', errors='replace') if stderr_log.is_file() else '(vazio)'
+        report = (
+            f'=== GoldenOSX-OS v{get_version()} QEMU Error Report ===\n'
+            f'Exit code: {rc}\n'
+            f'Kernel: {uname}\n'
+            f'WAYLAND_DISPLAY={os.environ.get("WAYLAND_DISPLAY", "")} '
+            f'DISPLAY={os.environ.get("DISPLAY", "")} '
+            f'XDG_RUNTIME_DIR={os.environ.get("XDG_RUNTIME_DIR", "")}\n'
+            f'Devices:\n{devs}\n'
+            f'Command:\n{" ".join(cmd)}\n\n'
+            f'=== QEMU / reims-vgpu STDERR ===\n{stderr_txt}\n\n'
+            f'=== vulkaninfo --summary ===\n{vk.stdout}\n'
+        )
+        out_file.write_text(report, encoding='utf-8')
+        return out_file
+    except Exception:
+        return None
+
+
+def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     qemu = locate_qemu()
     fw_code = locate_ovmf_code()
     rom = locate_reims_rom()
@@ -198,34 +294,60 @@ def launch_vm(vm: dict) -> None:
         ovmf_vars.write_bytes(bytes(540672))
 
     if not disk.is_file() or not oc_img.is_file():
-        print(f'\n  \033[31m[ERRO] Arquivo nao encontrado:\033[0m\n    Disk: {disk}\n    OC:   {oc_img}')
+        print(f'\n  \033[31m[ERRO] Arquivo da VM nao encontrado (particao desmontada?):\033[0m')
+        print(f'    Disk: {disk}')
+        print(f'    OC:   {oc_img}')
         input('  Pressione ENTER...')
         return
 
     mem_mb = int(vm.get('memory_mib', recommended_vm_ram_mb(get_mem_info_mb()[0])))
+    # Keep memfd size 2 MiB-aligned for hugepages/udmabuf
+    mem_mb = (mem_mb // 2) * 2
     cpus = int(vm.get('cpus', recommended_vcpus()))
     res = str(vm.get('resolution', '1280x800'))
     mac = str(vm.get('mac', f'52:54:00:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}'))
-    gpu_mode = str(vm.get('gpu_mode', 'reims-vgpu'))
+    gpu_mode = override_gpu_mode or str(vm.get('gpu_mode', 'reims-vgpu'))
 
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if gpu_mode == 'reims-vgpu':
+        if not rom:
+            print('\n  \033[31m[ERRO] ReimsGraphics.rom nao encontrado em /opt/golden-osx/engine/share/reims/!\033[0m')
+            input('  Pressione ENTER...')
+            return
+        if not os.environ.get('WAYLAND_DISPLAY') and not os.environ.get('DISPLAY'):
+            print('\n  \033[31m[ERRO] Sem servidor grafico Wayland/X11 ativo (sessao esta no TTY puro).\033[0m')
+            print('  A janela Vulkan do reims-vgpu precisa rodar dentro do cage (Wayland).')
+            ans = input('  Deseja tentar abrir o QEMU com GPU basica (std) mesmo assim? [s/N]: ').strip().lower()
+            if ans != 's':
+                return
+            gpu_mode = 'std'
+
+    _ensure_dirs()
     serial_log = LOGS_DIR / f'{vm["id"]}-serial.log'
     stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
 
-    # Apply ThinkPad unthrottle immediately before launch
-    subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], check=False)
+    # Ensure KVM, udmabuf permissions, and ThinkPad unthrottle right before launch
+    subprocess.run(['sudo', '/opt/golden-osx/sys/golden-tune.sh'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(['sudo', 'chmod', '666', '/dev/udmabuf', '/dev/kvm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     disk_aio = 'threads' if str(disk).startswith('/mnt/golden-scan/') else 'io_uring'
+    audio_backend = _pick_audio_backend()
+
+    # Exact Linux KVM flags matching tqmane/reims-vgpu reims-ctl (crates/reims-ctl/src/qemu.rs)
+    machine = 'q35,memory-backend=ram,dump-guest-core=off'
+    if gpu_mode == 'reims-vgpu':
+        machine += ',max-ram-below-4g=1G'
+
     cmd = [
         str(qemu),
         '-L', str(fw_code.parent),
         '-name', f'golden-osx-{vm["id"]}-{vm["name"]}',
-        '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
+        '-machine', machine,
+        '-object', f'memory-backend-memfd,id=ram,size={mem_mb}M,share=on,prealloc=on,prealloc-threads={cpus}',
         '-accel', 'kvm',
-        '-cpu', 'Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
-        '-smp', f'{cpus},sockets=1,cores={cpus},threads=1',
         '-m', f'{mem_mb}M',
-        '-object', f'memory-backend-memfd,id=ram,size={mem_mb}M,share=on',
+        '-cpu', 'Haswell-noTSX,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt',
+        '-smp', f'{cpus},sockets=1,cores={cpus},threads=1',
         '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
         '-global', 'ICH9-LPC.disable_s3=1',
         '-global', 'ICH9-LPC.disable_s4=1',
@@ -241,51 +363,68 @@ def launch_vm(vm: dict) -> None:
         '-device', 'ide-hd,bus=sata.3,drive=disk,rotation_rate=1',
         '-netdev', 'user,id=net0,ipv6=off',
         '-device', f'virtio-net-pci,netdev=net0,id=net0,mac={mac},addr=0x3',
-        '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on',
+        '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=7,p3=7,conditional-intr-mapping=on',
         '-device', 'usb-kbd,id=kbd,bus=xhci.0',
         '-device', 'usb-tablet,id=tablet,bus=xhci.0',
-        '-audiodev', 'pa,id=snd0',
+        '-audiodev', f'{audio_backend},id=snd0',
         '-device', 'virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7,streams=1,x-ascending-capabilities=on',
         '-serial', f'file:{serial_log}',
     ]
 
     if gpu_mode == 'reims-vgpu' and rom:
-        # Native Wayland/Vulkan zero-copy window managed directly by reims-graphics-pci inside cage!
+        # Match reims-ctl: omit displays=1 for single display; pass romfile & resolution
         cmd += [
             '-vga', 'none',
-            '-device', f'reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,displays=1,resolution={res},romfile={rom}',
+            '-device', f'reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile={rom},resolution={res}',
             '-display', 'none',
         ]
+    elif gpu_mode == 'vmware-svga':
+        cmd += ['-vga', 'none', '-device', 'vmware-svga,id=gfx,bus=pcie.0,addr=0x4', '-display', 'gtk']
     else:
         cmd += ['-vga', 'std', '-display', 'gtk']
 
-    print(f'\n  \033[32mIniciando [{vm["id"]}] {vm["name"]} ({mem_mb} MB RAM, {cpus} vCPUs, {gpu_mode}, KVM + udmabuf)...\033[0m')
+    print(f'\n  \033[32mIniciando [{vm["id"]}] {vm["name"]} ({mem_mb} MB RAM, {cpus} vCPUs, {gpu_mode}, audio={audio_backend}, KVM + udmabuf)...\033[0m')
     print(f'  Log de GPU/QEMU: {stderr_log}')
     print('  (Quando voce desligar o macOS 27, voltara automaticamente para este menu!)\n')
 
     env = os.environ.copy()
     env['LD_LIBRARY_PATH'] = f'{ENGINE_DIR / "lib"}:{env.get("LD_LIBRARY_PATH", "")}'
     env['PATH'] = f'{ENGINE_DIR / "bin"}:{env.get("PATH", "")}'
+    env.setdefault('RUST_LOG', 'info')
+    # Let reims-vgpu's SDL3 auto-pick Wayland or XWayland cleanly (winsys.rs)
+    env.pop('SDL_VIDEODRIVER', None)
+    env.pop('SDL_VIDEO_DRIVER', None)
 
     with stderr_log.open('wb') as ferr:
         rc = subprocess.run(cmd, env=env, stderr=ferr).returncode
 
     if rc != 0:
-        print(f'\n  \033[31m[ERRO] QEMU encerrou com codigo {rc}. Ultimas linhas do log:\033[0m')
-        tail = stderr_log.read_text(encoding='utf-8', errors='replace').splitlines()[-15:]
-        for ln in tail:
+        saved = _save_error_report(vm, stderr_log, cmd, rc)
+        print(f'\n  \033[31m[ERRO] QEMU encerrou com codigo {rc}. Ultimas linhas do log:\033[0m\n')
+        lines = stderr_log.read_text(encoding='utf-8', errors='replace').splitlines()
+        for ln in lines[-30:]:
             print(f'    {ln}')
-        input('\n  Pressione ENTER para voltar...')
+        if saved:
+            print(f'\n  \033[33m[LOG SALVO] Relatorio completo salvo em:\033[0m {saved}')
+        if gpu_mode == 'reims-vgpu':
+            print('\n  Opcoes:')
+            print('    [1] Tentar iniciar com GPU de emergencia (vmware-svga / GTK) para testar boot')
+            print('    [0] Voltar ao menu')
+            ans = input('  Escolha [0]: ').strip()
+            if ans == '1':
+                launch_vm(vm, override_gpu_mode='vmware-svga')
+                return
+        else:
+            input('\n  Pressione ENTER para voltar...')
 
 
-def import_windows_vms() -> None:
+def import_windows_vms() -> dict | None:
     header('Importar VM macOS 27 da Particao Windows / Disco Local')
     print('  Procurando particoes NTFS/ext4 com disk.qcow2 + opencore.img...\n')
     mnt_base = Path('/mnt/golden-scan')
     subprocess.run(['sudo', 'mkdir', '-p', str(mnt_base)], check=False)
 
     found: list[tuple[Path, Path, str]] = []
-    # Use sudo lsblk + blkid fallback so FSTYPE is ALWAYS populated even for unmounted partitions
     out = subprocess.check_output(['sudo', 'lsblk', '-rnpo', 'NAME,TYPE,FSTYPE,MOUNTPOINT'], text=True)
     for ln in out.splitlines():
         parts = ln.split(None, 3)
@@ -297,7 +436,7 @@ def import_windows_vms() -> None:
         fstype = parts[2] if len(parts) >= 3 else ''
         mp_str = parts[3] if len(parts) >= 4 else ''
         if not fstype:
-            fstype = subprocess.run(['sudo', 'blkid', '-o', 'value', '-s', 'TYPE', dev], capture_output=True, text=True).stdout.strip()
+            fstype = subprocess.run(['sudo', 'blkid', '-o', 'value', '-s', 'TYPE', dev], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
         if fstype.lower() == 'bitlocker':
             print(f'  [!] {dev} esta criptografada com BitLocker (desative BitLocker no Windows para acessar).')
             continue
@@ -309,28 +448,26 @@ def import_windows_vms() -> None:
             subprocess.run(['sudo', 'mkdir', '-p', str(mp)], check=False)
             mounted = False
             if fstype.lower() == 'ntfs':
-                # Try fast native Linux 7.3 ntfs3 first, then ntfs-3g (handling Windows Fast Startup)
                 ntfs_tries = [
                     ['sudo', 'mount', '-t', 'ntfs3', '-o', 'rw,uid=1000,gid=1000,force', dev, str(mp)],
                     ['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,remove_hiberfile', dev, str(mp)],
                 ]
-                for cmd in ntfs_tries:
-                    if subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode == 0:
+                for mcmd in ntfs_tries:
+                    if subprocess.run(mcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                         mounted = True
                         break
                 if not mounted:
                     subprocess.run(['sudo', 'ntfsfix', '-d', dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if subprocess.run(['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,remove_hiberfile', dev, str(mp)], stderr=subprocess.DEVNULL).returncode == 0:
+                    if subprocess.run(['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,remove_hiberfile', dev, str(mp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                         mounted = True
                 if not mounted:
                     print(f'  [!] Nao foi possivel montar {dev} (NTFS). Dica: no Windows use REINICIAR (nao Desligar).')
                     continue
             else:
-                if subprocess.run(['sudo', 'mount', dev, str(mp)], stderr=subprocess.DEVNULL).returncode != 0:
+                if subprocess.run(['sudo', 'mount', dev, str(mp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
                     continue
             print(f'  [OK] Montado {dev} ({fstype}) em {mp}')
 
-        # Search common gg-reims locations (including hidden .gemini folder!)
         patterns = [
             'Users/*/.gemini/antigravity/scratch/gg-reims/vms/*',
             'gg-reims/vms/*',
@@ -349,7 +486,6 @@ def import_windows_vms() -> None:
                     seen_disks.add(disk)
                     found.append((disk, oc, f'{dev} ({fstype})'))
 
-        # Broad fallback search if user moved disk.qcow2 elsewhere on the partition
         if not seen_disks:
             res = subprocess.run(
                 ['sudo', 'find', str(mp), '-maxdepth', '7', '-name', 'disk.qcow2', '-type', 'f'],
@@ -366,35 +502,46 @@ def import_windows_vms() -> None:
         print('  [!] Nenhuma VM gg-reims encontrada automaticamente.')
         d_in = input('  Caminho manual para disk.qcow2 (ou ENTER para voltar): ').strip()
         if not d_in:
-            return
+            return None
         o_in = input('  Caminho manual para opencore.img: ').strip()
         if Path(d_in).is_file() and Path(o_in).is_file():
             found.append((Path(d_in), Path(o_in), 'manual'))
         else:
             print('  [ERRO] Arquivos nao encontrados.')
             input('  Pressione ENTER...')
-            return
+            return None
 
     for idx, (disk, oc, src) in enumerate(found, 1):
         gb = disk.stat().st_size / (1024 ** 3)
         print(f'  [{idx}] {disk.parent.name}  ({gb:.1f} GB)  em {src}')
         print(f'      {disk}')
 
-    sel = input('\n  Escolha o numero para vincular (ou 0 para cancelar): ').strip()
+    sel = input('\n  Escolha o numero para vincular [1] (ou 0 para cancelar): ').strip() or '1'
     if not sel.isdigit() or int(sel) < 1 or int(sel) > len(found):
-        return
+        return None
     disk, oc, _ = found[int(sel) - 1]
 
     print('\n  Modo de uso:')
     print('    [1] Usar direto da particao atual (INSTANTANEO — ideal para testar no pendrive!)')
-    print('    [2] Copiar disk.qcow2 + opencore.img para o SSD Linux (/var/lib/golden-osx/vms/)')
+    print('    [2] Copiar disk.qcow2 + opencore.img para o sistema Linux (~/.config/golden-osx/vms/)')
     mode = input('  Escolha [1]: ').strip() or '1'
 
+    existing = load_vms()
+    # Reuse existing entry if exact same disk_path is already registered
+    for ex in existing:
+        if str(ex.get('disk_path')) == str(disk) and mode == '1':
+            print(f'\n  \033[32m[OK] Esta VM ja estava registrada como [{ex["id"]}] {ex["name"]}!\033[0m')
+            ans = input('  Deseja INICIAR ela agora? [S/n]: ').strip().lower()
+            if ans in ('', 's', 'y'):
+                launch_vm(ex)
+            return ex
+
     vm_id = 10
-    existing_ids = {int(v['id']) for v in load_vms()}
+    existing_ids = {int(v['id']) for v in existing}
     while vm_id in existing_ids:
         vm_id += 1
-    vm_name = disk.parent.name.split('-', 1)[-1] or 'macos27'
+    raw_name = disk.parent.name.split('-', 1)[-1] or 'macos27'
+    vm_name = re.sub(r'[^A-Za-z0-9._-]+', '-', raw_name).strip('-') or 'macos27'
     vm_dir = VMS_DIR / f'{vm_id}-{vm_name}'
     vm_dir.mkdir(parents=True, exist_ok=True)
 
@@ -422,8 +569,20 @@ def import_windows_vms() -> None:
         'opencore_path': str(oc_dst),
     }
     save_vm(meta)
-    print(f'\n  \033[32m[OK] VM [{vm_id}] {vm_name} pronta! (RAM auto: {meta["memory_mib"]} MB, {meta["cpus"]} vCPUs)\033[0m')
-    input('  Pressione ENTER para voltar...')
+
+    # Immediately verify persistence in load_vms()
+    verified = any(int(v['id']) == vm_id for v in load_vms())
+    if not verified:
+        print(f'\n  \033[31m[ERRO] Falha ao verificar registro da VM em {vm_dir / "vm.json"}!\033[0m')
+        input('  Pressione ENTER...')
+        return None
+
+    print(f'\n  \033[32m[OK] VM [{vm_id}] {vm_name} importada e salva em {vm_dir}!\033[0m')
+    print(f'       RAM auto: {meta["memory_mib"]} MB | {meta["cpus"]} vCPUs | {meta["gpu_mode"]}')
+    ans = input('\n  Deseja INICIAR a VM agora? [S/n]: ').strip().lower()
+    if ans in ('', 's', 'y'):
+        launch_vm(meta)
+    return meta
 
 
 def manage_vms_menu() -> None:
@@ -437,6 +596,8 @@ def manage_vms_menu() -> None:
         else:
             print('  Nenhuma VM configurada ainda. Use [I] para importar do Windows em 1 clique!')
         print('')
+        if vms:
+            print('  [S] Iniciar VM (ou digite o numero do ID, ex: 10)')
         print('  [I] Importar VM macOS 27 pronta do Windows (NTFS / Disco Local)')
         print('  [E] Editar RAM / vCPU / Resolucao / GPU de uma VM')
         print('  [D] Remover entrada de uma VM (nao apaga disk.qcow2 externo)')
@@ -446,8 +607,20 @@ def manage_vms_menu() -> None:
             return
         if ch == 'i':
             import_windows_vms()
+        elif ch == 's' and vms:
+            if len(vms) == 1:
+                launch_vm(vms[0])
+            else:
+                vid = input('  ID da VM para iniciar: ').strip()
+                target = next((v for v in vms if str(v['id']) == vid), None)
+                if target:
+                    launch_vm(target)
+        elif ch.isdigit() and vms:
+            target = next((v for v in vms if str(v['id']) == ch), None)
+            if target:
+                launch_vm(target)
         elif ch == 'e' and vms:
-            vid = input('  ID da VM: ').strip()
+            vid = str(vms[0]['id']) if len(vms) == 1 else input('  ID da VM: ').strip()
             target = next((v for v in vms if str(v['id']) == vid), None)
             if not target:
                 continue
@@ -460,8 +633,8 @@ def manage_vms_menu() -> None:
             res = input(f'  Resolucao [{target["resolution"]}]: ').strip()
             if re.match(r'^\d+x\d+$', res):
                 target['resolution'] = res
-            g = input(f'  GPU (reims-vgpu / std) [{target["gpu_mode"]}]: ').strip()
-            if g in ('reims-vgpu', 'std'):
+            g = input(f'  GPU (reims-vgpu / vmware-svga / std) [{target["gpu_mode"]}]: ').strip()
+            if g in ('reims-vgpu', 'vmware-svga', 'std'):
                 target['gpu_mode'] = g
             save_vm(target)
             print('  [OK] Salvo!')
@@ -512,7 +685,8 @@ def diagnostics_menu() -> None:
     header('Diagnostico & Logs')
     print('  [1] Ver GPU Vulkan (vulkaninfo --summary)')
     print('  [2] Ver ultimo log da VM (qemu-stderr.log)')
-    print('  [3] Abrir terminal Bash completo')
+    print('  [3] Ver dispositivos KVM / udmabuf / DRI / ROM')
+    print('  [4] Abrir terminal Bash completo')
     print('  [0] Voltar')
     ch = input('\n  Opcao: ').strip()
     if ch == '1':
@@ -523,13 +697,21 @@ def diagnostics_menu() -> None:
         logs = sorted(LOGS_DIR.glob('*-qemu-stderr.log'), key=lambda p: p.stat().st_mtime, reverse=True)
         if logs:
             clear()
-            print(f'=== {logs[0]} (ultimas 45 linhas) ===\n')
-            for ln in logs[0].read_text(encoding='utf-8', errors='replace').splitlines()[-45:]:
+            print(f'=== {logs[0]} (ultimas 50 linhas) ===\n')
+            for ln in logs[0].read_text(encoding='utf-8', errors='replace').splitlines()[-50:]:
                 print(ln)
         else:
             print('  Nenhum log ainda.')
         input('\n  Pressione ENTER...')
     elif ch == '3':
+        clear()
+        subprocess.run(['ls', '-la', '/dev/kvm', '/dev/udmabuf', '/dev/dri'], check=False)
+        print(f'\n  ROM:  {locate_reims_rom()}')
+        print(f'  QEMU: {locate_qemu()}')
+        print(f'  OVMF: {locate_ovmf_code()}')
+        print(f'  WAYLAND_DISPLAY={os.environ.get("WAYLAND_DISPLAY", "")}  DISPLAY={os.environ.get("DISPLAY", "")}')
+        input('\n  Pressione ENTER...')
+    elif ch == '4':
         clear()
         print('  Digite "exit" para voltar ao menu GoldenOSX-OS.\n')
         subprocess.run(['/bin/bash'], check=False)
@@ -551,7 +733,7 @@ def main() -> int:
             print(f'  \033[1;32m[1] Iniciar {default_vm["name"]} ({default_vm["memory_mib"]} MB RAM, {default_vm["cpus"]} vCPUs, {default_vm["gpu_mode"]})\033[0m')
         else:
             print('  \033[1;33m[1] Importar sua VM macOS 27 do Windows (primeiro uso — 1 clique!)\033[0m')
-        print('  [2] Gerenciar VMs (Importar / Editar RAM, vCPU, Resolucao)')
+        print('  [2] Gerenciar VMs (Iniciar / Importar / Editar RAM, vCPU, Resolucao)')
         print('  [3] Wi-Fi & Rede (nmtui)')
         print('  [4] Performance & ThrottleStop Linux (BD PROCHOT / PL1-PL2)')
         print('  [5] Verificar & Instalar Atualizacoes (OTA GitHub)')
