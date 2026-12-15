@@ -53,18 +53,18 @@ def get_mem_info_mb() -> tuple[int, int]:
 
 
 def recommended_vm_ram_mb(host_total_mb: int) -> int:
-    """Smart RAM sizing: 4608 MB (4.5 GiB) on 8 GB Linux hosts (~3.2 GiB left for page cache + Vulkan VRAM)."""
+    """Smart RAM sizing: 4300 MB (~4.2 GiB) on 8 GB hosts (proven sweet spot: ~3.7 GiB left for Vulkan VRAM + SSD cache)."""
     if host_total_mb <= 9000:
-        return 4608
+        return 4300
     if host_total_mb <= 13500:
-        return 6656
+        return 6500
     return 8192
 
 
 def recommended_vcpus() -> int:
     cnt = os.cpu_count() or 4
     if cnt >= 8:
-        return 6
+        return 4
     return max(2, cnt - 1)
 
 
