@@ -4,10 +4,13 @@ set -u
 
 REPO_CONF="/etc/golden-osx/repo.conf"
 LOCAL_VER_FILE="/opt/golden-osx/VERSION"
-GITHUB_REPO=""
+GITHUB_REPO="lucasmotasuper6767-create/golden-osx-os"
 GITHUB_BRANCH="main"
 
 [ -f "$REPO_CONF" ] && source "$REPO_CONF"
+if [ -z "${GITHUB_REPO:-}" ] || [[ "$GITHUB_REPO" == *"CONFIGURE_ME"* ]]; then
+    GITHUB_REPO="lucasmotasuper6767-create/golden-osx-os"
+fi
 
 LOCAL_VER="1.0.0"
 [ -f "$LOCAL_VER_FILE" ] && LOCAL_VER=$(tr -d ' \r\n' < "$LOCAL_VER_FILE")

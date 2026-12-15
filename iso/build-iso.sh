@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE_TAR="${1:?Usage: build-iso.sh <engine.tar.gz> <out_dir>}"
 OUT_DIR="${2:?Usage: build-iso.sh <engine.tar.gz> <out_dir>}"
-GITHUB_REPO="${GITHUB_REPOSITORY:-CONFIGURE_ME/golden-osx-os}"
+GITHUB_REPO="${GITHUB_REPOSITORY:-lucasmotasuper6767-create/golden-osx-os}"
 VERSION="$(tr -d ' \r\n' < "$REPO_ROOT/VERSION")"
 
 WORK="/tmp/golden-iso-work"
