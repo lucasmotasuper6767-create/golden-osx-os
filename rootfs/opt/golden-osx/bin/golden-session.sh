@@ -21,12 +21,25 @@ export QT_QPA_PLATFORM=wayland
 # Raise open-file descriptor limit for reims-vgpu memfd/dmabuf views
 ulimit -n 65536 2>/dev/null || true
 
-# Start PipeWire audio daemon if installed
+# Ensure DBus user session bus is exported so PipeWire/WirePlumber can open ALSA hardware sinks!
+if [ -S "${XDG_RUNTIME_DIR}/bus" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+# Start PipeWire audio stack via systemd --user first (proper DBus + logind audio seat), fallback to manual
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user start pipewire pipewire-pulse wireplumber >/dev/null 2>&1 || true
+fi
 if command -v pipewire >/dev/null 2>&1 && ! pgrep -u "$UID_NUM" pipewire >/dev/null 2>&1; then
     pipewire >/tmp/pipewire.log 2>&1 &
-    sleep 0.4
+    sleep 0.5
     command -v wireplumber >/dev/null 2>&1 && wireplumber >/tmp/wireplumber.log 2>&1 &
     command -v pipewire-pulse >/dev/null 2>&1 && pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+fi
+sleep 0.3
+if command -v wpctl >/dev/null 2>&1; then
+    wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.85 >/dev/null 2>&1 || true
 fi
 
 # Launch cage Wayland compositor hosting our lightweight foot terminal + GoldenOSX-OS TUI

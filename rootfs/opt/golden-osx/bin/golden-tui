@@ -53,18 +53,18 @@ def get_mem_info_mb() -> tuple[int, int]:
 
 
 def recommended_vm_ram_mb(host_total_mb: int) -> int:
-    """Smart RAM sizing: 4300 MB on 8 GB hosts (keeps ~3.5 GB for SSD cache + Vulkan VRAM)."""
+    """Smart RAM sizing: 4608 MB (4.5 GiB) on 8 GB Linux hosts (~3.2 GiB left for page cache + Vulkan VRAM)."""
     if host_total_mb <= 9000:
-        return 4300
+        return 4608
     if host_total_mb <= 13500:
-        return 6500
+        return 6656
     return 8192
 
 
 def recommended_vcpus() -> int:
     cnt = os.cpu_count() or 4
     if cnt >= 8:
-        return 4
+        return 6
     return max(2, cnt - 1)
 
 
@@ -240,13 +240,36 @@ def save_vm(meta: dict) -> None:
             pass
 
 
+def _ensure_audio_ready() -> None:
+    """Ensure PipeWire/WirePlumber session is running and default output is unmuted at 85%."""
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    bus = runtime / 'bus'
+    if bus.exists() and not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        os.environ['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={bus}'
+    subprocess.run(['systemctl', '--user', 'start', 'pipewire', 'pipewire-pulse', 'wireplumber'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if shutil.which('wpctl'):
+        subprocess.run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(['wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', '0.85'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if shutil.which('amixer'):
+        for ctl in ('Master', 'Speaker', 'Headphone', 'PCM'):
+            subprocess.run(['amixer', '-q', 'sset', ctl, 'unmute', '85%'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
 def _pick_audio_backend() -> str:
-    """Detect active PipeWire/PulseAudio socket; fallback cleanly to 'none' so QEMU never aborts."""
+    """Detect active PipeWire/PulseAudio/ALSA backend; fallback cleanly to 'none' so QEMU never aborts."""
+    _ensure_audio_ready()
     runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
     if (runtime / 'pipewire-0').exists():
+        # Verify PipeWire has a real hardware sink (not only Dummy Output)
+        if shutil.which('wpctl'):
+            wp = subprocess.run(['wpctl', 'status'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            if 'ALSA' in wp.stdout or 'Built-in Audio' in wp.stdout or 'Audio' in wp.stdout:
+                return 'pipewire'
         return 'pipewire'
     if (runtime / 'pulse' / 'native').exists():
         return 'pa'
+    if Path('/dev/snd/pcmC0D0p').exists():
+        return 'alsa'
     return 'none'
 
 
@@ -322,8 +345,24 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
             gpu_mode = 'std'
 
     _ensure_dirs()
-    serial_log = LOGS_DIR / f'{vm["id"]}-serial.log'
-    stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
+    # Write logs directly next to disk.qcow2 when writable so they ALWAYS survive Live USB reboots!
+    try:
+        test_log = disk.parent / 'golden-last-qemu-stderr.log'
+        test_log.touch(exist_ok=True)
+        stderr_log = test_log
+        serial_log = disk.parent / 'golden-last-serial.log'
+    except OSError:
+        serial_log = LOGS_DIR / f'{vm["id"]}-serial.log'
+        stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
+
+    # Persistent shader/pipeline cache on SSD next to disk.qcow2 (eliminates stutter on Live USB!)
+    cache_root = disk.parent / '.golden-cache'
+    mesa_cache = cache_root / 'mesa'
+    try:
+        mesa_cache.mkdir(parents=True, exist_ok=True)
+        use_persistent_cache = True
+    except OSError:
+        use_persistent_cache = False
 
     # Ensure KVM, ignore_msrs=1 (required by macOS XNU!), udmabuf permissions, and ThinkPad unthrottle right before launch
     subprocess.run(['sudo', '/opt/golden-osx/sys/golden-tune.sh'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -332,6 +371,7 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     subprocess.run(['sudo', 'sh', '-c', 'echo 1 > /sys/module/kvm/parameters/ignore_msrs 2>/dev/null || true; echo 0 > /sys/module/kvm/parameters/report_ignored_msrs 2>/dev/null || true'], check=False)
 
     disk_aio = 'threads' if str(disk).startswith('/mnt/golden-scan/') else 'io_uring'
+    disk_ctrl = str(vm.get('disk_controller', 'nvme'))
     audio_backend = _pick_audio_backend()
 
     # Exact Linux KVM flags matching tqmane/reims-vgpu reims-ctl (crates/reims-ctl/src/qemu.rs)
@@ -357,11 +397,18 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
         '-drive', f'if=pflash,format=raw,readonly=on,file={fw_code}',
         '-drive', f'if=pflash,format=raw,file={ovmf_vars}',
         '-smbios', 'type=2',
+        '-smbios', 'type=17,speed=2666,memory_type=26',
         '-device', 'ich9-ahci,id=sata,addr=0x2',
         '-drive', f'id=opencore,if=none,format=raw,snapshot=on,cache=writeback,file={oc_img}',
         '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
-        '-drive', f'id=disk,if=none,format=qcow2,cache=writeback,aio={disk_aio},discard=unmap,file={disk}',
-        '-device', 'ide-hd,bus=sata.3,drive=disk,rotation_rate=1',
+        '-drive', f'id=disk,if=none,format=qcow2,cache=writeback,aio={disk_aio},l2-cache-size=32M,discard=unmap,file={disk}',
+    ]
+    if disk_ctrl == 'sata':
+        cmd += ['-device', 'ide-hd,bus=sata.3,drive=disk,rotation_rate=1']
+    else:
+        cmd += ['-device', 'nvme,drive=disk,serial=golden-nvme,addr=0xa']
+
+    cmd += [
         '-netdev', 'user,id=net0,ipv6=off',
         '-device', f'virtio-net-pci,netdev=net0,id=net0,mac={mac},addr=0x3',
         '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=7,p3=7,conditional-intr-mapping=on',
@@ -369,6 +416,9 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
         '-device', 'usb-tablet,id=tablet,bus=xhci.0',
         '-audiodev', f'{audio_backend},id=snd0',
         '-device', 'virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7,streams=1,x-ascending-capabilities=on',
+        '-device', 'virtio-sound-pci,id=audioin,audiodev=snd0,addr=0x8,streams=1,input-streams=1,x-ascending-capabilities=on',
+        '-device', 'ich9-intel-hda,id=hda,addr=0x1b',
+        '-device', 'hda-output,bus=hda.0,audiodev=snd0',
         '-serial', f'file:{serial_log}',
     ]
 
@@ -384,28 +434,27 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     else:
         cmd += ['-vga', 'std', '-display', 'gtk']
 
-    print(f'\n  \033[32mIniciando [{vm["id"]}] {vm["name"]} ({mem_mb} MB RAM, {cpus} vCPUs, {gpu_mode}, audio={audio_backend}, KVM + udmabuf)...\033[0m')
+    print(f'\n  \033[32mIniciando [{vm["id"]}] {vm["name"]} ({mem_mb} MB RAM, {cpus} vCPUs, {disk_ctrl.upper()}, {gpu_mode}, audio={audio_backend})...\033[0m')
     print(f'  Log de GPU/QEMU: {stderr_log}')
+    if use_persistent_cache:
+        print(f'  Cache de Shaders SSD: {cache_root}')
     print('  (Quando voce desligar o macOS 27, voltara automaticamente para este menu!)\n')
 
     env = os.environ.copy()
     env['LD_LIBRARY_PATH'] = f'{ENGINE_DIR / "lib"}:{env.get("LD_LIBRARY_PATH", "")}'
     env['PATH'] = f'{ENGINE_DIR / "bin"}:{env.get("PATH", "")}'
     env.setdefault('RUST_LOG', 'info')
+    if use_persistent_cache:
+        env['XDG_CACHE_HOME'] = str(cache_root)
+        env['MESA_SHADER_CACHE_DIR'] = str(mesa_cache)
+        env['MESA_SHADER_CACHE_MAX_SIZE'] = '2G'
     # Let reims-vgpu's SDL3 auto-pick Wayland or XWayland cleanly (winsys.rs)
     env.pop('SDL_VIDEODRIVER', None)
     env.pop('SDL_VIDEO_DRIVER', None)
 
+    run_cmd = (['ionice', '-c', '2', '-n', '0'] + cmd) if shutil.which('ionice') else cmd
     with stderr_log.open('wb') as ferr:
-        rc = subprocess.run(cmd, env=env, stderr=ferr).returncode
-
-    # Always copy last QEMU stderr + serial log next to disk.qcow2 so we can diagnose from Windows even if closed manually!
-    try:
-        shutil.copy2(stderr_log, disk.parent / 'golden-last-qemu-stderr.log')
-        if serial_log.is_file() and serial_log.stat().st_size > 0:
-            shutil.copy2(serial_log, disk.parent / 'golden-last-serial.log')
-    except OSError:
-        pass
+        rc = subprocess.run(run_cmd, env=env, stderr=ferr).returncode
 
     if rc != 0:
         saved = _save_error_report(vm, stderr_log, cmd, rc)
@@ -573,6 +622,7 @@ def import_windows_vms() -> dict | None:
         'memory_mib': recommended_vm_ram_mb(host_mb),
         'resolution': '1280x800',
         'gpu_mode': 'reims-vgpu',
+        'disk_controller': 'nvme',
         'mac': f'52:54:00:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}',
         'disk_path': str(disk_dst),
         'opencore_path': str(oc_dst),
@@ -645,6 +695,9 @@ def manage_vms_menu() -> None:
             g = input(f'  GPU (reims-vgpu / vmware-svga / std) [{target["gpu_mode"]}]: ').strip()
             if g in ('reims-vgpu', 'vmware-svga', 'std'):
                 target['gpu_mode'] = g
+            dc = input(f'  Controladora de disco (nvme / sata) [{target.get("disk_controller", "nvme")}]: ').strip().lower()
+            if dc in ('nvme', 'sata'):
+                target['disk_controller'] = dc
             save_vm(target)
             print('  [OK] Salvo!')
             time.sleep(1)

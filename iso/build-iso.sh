@@ -54,7 +54,7 @@ apt-get install -y --no-install-recommends \
     libwayland-client0 libwayland-cursor0 libwayland-egl1 libdecor-0-0 libdecor-0-plugin-1-gtk \
     libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxfixes3 libxss1 libxtst6 libxkbcommon0 \
     libglib2.0-0t64 libpixman-1-0 libslirp0 libfdt1 libusb-1.0-0 liburing2 libgnutls30t64 libgtk-3-0t64 \
-    pipewire pipewire-pulse wireplumber libpipewire-0.3-0 libpulse0 libasound2t64 \
+    pipewire pipewire-pulse wireplumber libpipewire-0.3-0 libpulse0 libasound2t64 alsa-utils \
     network-manager wpasupplicant rfkill \
     ntfs-3g dosfstools e2fsprogs parted gdisk rsync \
     msr-tools zram-tools sudo curl ca-certificates tar xz-utils python3 \

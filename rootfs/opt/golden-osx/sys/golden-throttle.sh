@@ -59,6 +59,21 @@ apply_once() {
         [ -w "$cpu/scaling_governor" ] && echo "$GOVERNOR" > "$cpu/scaling_governor" 2>/dev/null || true
         [ -w "$cpu/energy_performance_preference" ] && echo "$EPP_MODE" > "$cpu/energy_performance_preference" 2>/dev/null || true
     done
+
+    # 4. Intel UHD iGPU RPS boost (prevent 300 MHz idle stutter when scrolling/dragging macOS windows!)
+    for card in /sys/class/drm/card[0-9]*; do
+        [ -f "$card/gt_max_freq_mhz" ] || continue
+        local max_f
+        max_f=$(cat "$card/gt_RP0_freq_mhz" 2>/dev/null || cat "$card/gt_max_freq_mhz" 2>/dev/null || echo "")
+        if [ -n "$max_f" ]; then
+            local target_min=$(( max_f * 65 / 100 ))
+            [ "$target_min" -lt 600 ] && target_min=600
+            [ "$target_min" -gt "$max_f" ] && target_min="$max_f"
+            [ -w "$card/gt_max_freq_mhz" ] && echo "$max_f" > "$card/gt_max_freq_mhz" 2>/dev/null || true
+            [ -w "$card/gt_boost_freq_mhz" ] && echo "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
+            [ -w "$card/gt_min_freq_mhz" ] && echo "$target_min" > "$card/gt_min_freq_mhz" 2>/dev/null || true
+        fi
+    done
 }
 
 restore_stock() {
@@ -76,6 +91,12 @@ restore_stock() {
         [ -d "$cpu" ] || continue
         [ -w "$cpu/scaling_governor" ] && echo "powersave" > "$cpu/scaling_governor" 2>/dev/null || true
         [ -w "$cpu/energy_performance_preference" ] && echo "balance_performance" > "$cpu/energy_performance_preference" 2>/dev/null || true
+    done
+    for card in /sys/class/drm/card[0-9]*; do
+        [ -f "$card/gt_RPn_freq_mhz" ] || continue
+        local rpn
+        rpn=$(cat "$card/gt_RPn_freq_mhz" 2>/dev/null || echo "300")
+        [ -w "$card/gt_min_freq_mhz" ] && echo "$rpn" > "$card/gt_min_freq_mhz" 2>/dev/null || true
     done
 }
 
