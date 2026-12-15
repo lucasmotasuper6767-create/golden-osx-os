@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import plistlib
 import re
 import secrets
 import shutil
@@ -300,6 +301,23 @@ def _save_error_report(vm: dict, stderr_log: Path, cmd: list[str], rc: int) -> P
         return None
 
 
+def _read_opencore_rom_mac(oc_img: Path) -> str | None:
+    """Read PlatformInfo->Generic->ROM (6 bytes) directly from opencore.img so en0 MAC matches ROM 100% (required for Apple ID!)."""
+    try:
+        raw = oc_img.read_bytes()
+        for m in re.finditer(rb'<\?xml version="1\.0" encoding="UTF-8"\?>.*?</plist>', raw, re.S):
+            blob = m.group(0)
+            if b'PlatformInfo' in blob and b'SystemSerialNumber' in blob:
+                d = plistlib.loads(blob)
+                rom = d.get('PlatformInfo', {}).get('Generic', {}).get('ROM')
+                if isinstance(rom, (bytes, bytearray)) and len(rom) == 6:
+                    return ':'.join(f'{b:02x}' for b in rom)
+                break
+    except Exception:
+        pass
+    return None
+
+
 def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     qemu = locate_qemu()
     fw_code = locate_ovmf_code()
@@ -312,9 +330,16 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     vm_dir = Path(vm['_dir'])
     disk = Path(vm.get('disk_path') or (vm_dir / 'disk.qcow2'))
     oc_img = Path(vm.get('opencore_path') or (vm_dir / 'opencore.img'))
-    ovmf_vars = vm_dir / 'ovmf_vars.fd'
-    if not ovmf_vars.is_file():
-        ovmf_vars.write_bytes(bytes(540672))
+    # Persist ovmf_vars.fd (NVRAM) on SSD next to disk.qcow2 so Apple ID/iServices NVRAM survives Live USB reboots!
+    ssd_ovmf = disk.parent / 'ovmf_vars.fd'
+    try:
+        if not ssd_ovmf.is_file():
+            ssd_ovmf.write_bytes(bytes(540672))
+        ovmf_vars = ssd_ovmf
+    except OSError:
+        ovmf_vars = vm_dir / 'ovmf_vars.fd'
+        if not ovmf_vars.is_file():
+            ovmf_vars.write_bytes(bytes(540672))
 
     if not disk.is_file() or not oc_img.is_file():
         print(f'\n  \033[31m[ERRO] Arquivo da VM nao encontrado (particao desmontada?):\033[0m')
@@ -328,7 +353,8 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     mem_mb = (mem_mb // 2) * 2
     cpus = int(vm.get('cpus', recommended_vcpus()))
     res = str(vm.get('resolution', '1280x800'))
-    mac = str(vm.get('mac', f'52:54:00:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}'))
+    # CRITICAL for Apple ID: match virtio-net-pci en0 MAC address to OpenCore PlatformInfo->Generic->ROM!
+    mac = _read_opencore_rom_mac(oc_img) or str(vm.get('mac', f'3c:07:54:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}'))
     gpu_mode = override_gpu_mode or str(vm.get('gpu_mode', 'reims-vgpu'))
 
     if gpu_mode == 'reims-vgpu':

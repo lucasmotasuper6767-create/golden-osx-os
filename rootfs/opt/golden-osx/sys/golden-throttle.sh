@@ -96,16 +96,19 @@ apply_once() {
 
     # 4. Intel UHD iGPU RPS boost (prevent 300 MHz idle stutter when scrolling/dragging macOS windows!)
     for card in /sys/class/drm/card[0-9]*; do
-        [ -f "$card/gt_max_freq_mhz" ] || continue
+        [ -f "$card/gt_max_freq_mhz" ] || [ -f "$card/gt/gt0/rps_max_freq_mhz" ] || continue
         local max_f
-        max_f=$(cat "$card/gt_RP0_freq_mhz" 2>/dev/null || cat "$card/gt_max_freq_mhz" 2>/dev/null || echo "")
+        max_f=$(cat "$card/gt_RP0_freq_mhz" 2>/dev/null || cat "$card/gt/gt0/rps_RP0_freq_mhz" 2>/dev/null || cat "$card/gt_max_freq_mhz" 2>/dev/null || echo "")
         if [ -n "$max_f" ]; then
-            local target_min=$(( max_f * 65 / 100 ))
-            [ "$target_min" -lt 600 ] && target_min=600
+            local target_min=$(( max_f * 70 / 100 ))
+            [ "$target_min" -lt 700 ] && target_min=700
             [ "$target_min" -gt "$max_f" ] && target_min="$max_f"
             [ -w "$card/gt_max_freq_mhz" ] && echo "$max_f" > "$card/gt_max_freq_mhz" 2>/dev/null || true
             [ -w "$card/gt_boost_freq_mhz" ] && echo "$max_f" > "$card/gt_boost_freq_mhz" 2>/dev/null || true
             [ -w "$card/gt_min_freq_mhz" ] && echo "$target_min" > "$card/gt_min_freq_mhz" 2>/dev/null || true
+            [ -w "$card/gt/gt0/rps_max_freq_mhz" ] && echo "$max_f" > "$card/gt/gt0/rps_max_freq_mhz" 2>/dev/null || true
+            [ -w "$card/gt/gt0/rps_boost_freq_mhz" ] && echo "$max_f" > "$card/gt/gt0/rps_boost_freq_mhz" 2>/dev/null || true
+            [ -w "$card/gt/gt0/rps_min_freq_mhz" ] && echo "$target_min" > "$card/gt/gt0/rps_min_freq_mhz" 2>/dev/null || true
         fi
     done
 }
