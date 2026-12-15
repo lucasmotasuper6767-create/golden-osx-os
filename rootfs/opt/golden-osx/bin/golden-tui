@@ -519,7 +519,7 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     env.pop('SDL_VIDEO_DRIVER', None)
 
     run_cmd = (['ionice', '-c', '2', '-n', '0'] + cmd) if shutil.which('ionice') else cmd
-    # Background telemetry logger (CPU MHz, iGPU MHz, Temp, Free RAM every 10s) to catch any thermal/TDP/RAM drops!
+    # Background telemetry logger (CPU MHz, iGPU MHz, Temp, Package Watts, PL1 MMIO/MSR, Free RAM every 10s)
     telem_proc = None
     try:
         telem_file = disk.parent / 'golden-last-telemetry.log'
@@ -528,14 +528,20 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
             'echo "=== GoldenOSX-OS Telemetry ==="; '
             'vulkaninfo --summary 2>/dev/null | grep -E "driverName|driverInfo|deviceName|apiVersion" || true; '
             'mount | grep golden-scan || true; '
+            'prev_e=$(cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null || echo 0); '
             'while true; do '
+            '  sleep 10; '
             '  ts=$(date +%H:%M:%S); '
             '  cpu=$(awk "{printf \\"%d\\", \\$1/1000}" /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0); '
             '  gpu=$(cat /sys/class/drm/card*/gt_act_freq_mhz 2>/dev/null | head -n1 || echo 0); '
             '  temp=$(for z in /sys/class/thermal/thermal_zone*; do grep -qiE "x86_pkg_temp|cpu" "$z/type" 2>/dev/null && { awk "{printf \\"%d\\", \\$1/1000}" "$z/temp"; break; }; done); '
+            '  cur_e=$(cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null || echo 0); '
+            '  watts=$(awk -v a="$prev_e" -v b="$cur_e" "BEGIN{if(b>a) printf \\"%.1f\\", (b-a)/10000000.0; else print \\"0\\"}"); '
+            '  prev_e="$cur_e"; '
+            '  pl1_msr=$(awk "{printf \\"%d\\", \\$1/1000000}" /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null || echo 0); '
+            '  pl1_mmio=$(awk "{printf \\"%d\\", \\$1/1000000}" /sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw 2>/dev/null || echo 0); '
             '  avail=$(awk "/MemAvailable:/ {printf \\"%d\\", \\$2/1024}" /proc/meminfo 2>/dev/null || echo 0); '
-            '  echo "$ts CPU=${cpu}MHz iGPU=${gpu}MHz Temp=${temp:-0}C MemAvail=${avail}MB"; '
-            '  sleep 10; '
+            '  echo "$ts CPU=${cpu}MHz iGPU=${gpu}MHz Temp=${temp:-0}C Pkg=${watts}W PL1=${pl1_msr}/${pl1_mmio}W MemAvail=${avail}MB"; '
             'done'
         )
         telem_proc = subprocess.Popen(['/bin/bash', '-c', telem_script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
