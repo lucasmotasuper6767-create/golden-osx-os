@@ -38,7 +38,13 @@ if [ ! -e /dev/zram0 ] || ! swapon --show | grep -q '/dev/zram0'; then
     fi
 fi
 
-# 6. Enable KVM halt polling for snappy macOS guest interactivity
+# 6. Enable KVM halt polling + ignore_msrs=1 (required by macOS XNU kernel under Linux KVM!)
 if [ -w /sys/module/kvm/parameters/halt_poll_ns ]; then
     echo 200000 > /sys/module/kvm/parameters/halt_poll_ns 2>/dev/null || true
+fi
+if [ -w /sys/module/kvm/parameters/ignore_msrs ]; then
+    echo 1 > /sys/module/kvm/parameters/ignore_msrs 2>/dev/null || true
+fi
+if [ -w /sys/module/kvm/parameters/report_ignored_msrs ]; then
+    echo 0 > /sys/module/kvm/parameters/report_ignored_msrs 2>/dev/null || true
 fi
