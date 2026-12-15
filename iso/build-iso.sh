@@ -61,11 +61,13 @@ apt-get install -y --no-install-recommends \
     live-boot \
     systemd-sysv initramfs-tools \
     dbus dbus-user-session libpam-systemd seatd polkitd \
-    firmware-linux-free firmware-iwlwifi firmware-misc-nonfree intel-microcode \
-    cage foot fonts-dejavu-core \
+    firmware-linux-free firmware-iwlwifi firmware-intel-graphics firmware-misc-nonfree intel-microcode wireless-regdb \
+    cage foot fonts-dejavu-core xkb-data \
     mesa-vulkan-drivers libvulkan1 vulkan-tools libegl1 libgbm1 libgl1 libdrm2 \
+    libva2 libva-drm2 intel-media-va-driver i965-va-driver \
     libwayland-client0 libwayland-cursor0 libwayland-egl1 libdecor-0-0 libdecor-0-plugin-1-gtk \
-    libglib2.0-0t64 libpixman-1-0 libslirp0 libusb-1.0-0 liburing2 libgnutls30t64 libgtk-3-0t64 \
+    libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxfixes3 libxss1 libxtst6 libxkbcommon0 \
+    libglib2.0-0t64 libpixman-1-0 libslirp0 libfdt1 libusb-1.0-0 liburing2 libgnutls30t64 libgtk-3-0t64 \
     pipewire pipewire-pulse wireplumber libpipewire-0.3-0 libpulse0 libasound2t64 \
     network-manager wpasupplicant rfkill \
     ntfs-3g dosfstools e2fsprogs parted gdisk rsync \
@@ -141,6 +143,18 @@ systemctl enable NetworkManager.service
 systemctl enable seatd.service || true
 systemctl enable golden-tune.service
 systemctl enable golden-throttle.service
+
+# Verify ZERO missing shared libraries for QEMU, reims-vgpu-compile, cage, and foot!
+for bin in /opt/golden-osx/engine/bin/qemu-system-x86_64 /opt/golden-osx/engine/bin/reims-vgpu-compile /usr/bin/cage /usr/bin/foot; do
+    [ -x "$bin" ] || { echo "ERROR: Required binary missing: $bin" >&2; exit 1; }
+    if ldd "$bin" | grep -q "not found"; then
+        echo "ERROR: Missing shared libraries for $bin:" >&2
+        ldd "$bin" | grep "not found" >&2
+        exit 1
+    fi
+done
+/opt/golden-osx/engine/bin/qemu-system-x86_64 -device help | grep -q '"reims-graphics-pci"'
+echo "[OK] Verified zero missing shared libraries & reims-graphics-pci works inside chroot!"
 
 # Regenerate initramfs & clean apt caches to keep ISO super compact
 update-initramfs -u -k all
