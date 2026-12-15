@@ -240,8 +240,8 @@ def save_vm(meta: dict) -> None:
             pass
 
 
-def _ensure_audio_ready() -> None:
-    """Ensure PipeWire/WirePlumber session is running and default output is unmuted at 85%."""
+def _ensure_audio_ready(vol: float = 1.35) -> None:
+    """Ensure PipeWire/WirePlumber session is running and default output is unmuted + boosted."""
     runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
     bus = runtime / 'bus'
     if bus.exists() and not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
@@ -249,10 +249,10 @@ def _ensure_audio_ready() -> None:
     subprocess.run(['systemctl', '--user', 'start', 'pipewire', 'pipewire-pulse', 'wireplumber'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     if shutil.which('wpctl'):
         subprocess.run(['wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(['wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', '0.85'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(['wpctl', 'set-volume', '-l', '1.5', '@DEFAULT_AUDIO_SINK@', f'{vol:.2f}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     if shutil.which('amixer'):
-        for ctl in ('Master', 'Speaker', 'Headphone', 'PCM'):
-            subprocess.run(['amixer', '-q', 'sset', ctl, 'unmute', '85%'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        for ctl in ('Master', 'Speaker', 'Headphone', 'PCM', 'Front'):
+            subprocess.run(['amixer', '-q', 'sset', ctl, 'unmute', '100%'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def _pick_audio_backend() -> str:
@@ -356,10 +356,30 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
         stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
 
     # Persistent shader/pipeline cache on SSD next to disk.qcow2 (eliminates stutter on Live USB!)
+    # CRITICAL: reims-vgpu-vulkan reads $HOME/.cache/reims-vgpu-vulkan (NOT XDG_CACHE_HOME!),
+    # so we symlink ~/.cache/reims-vgpu-vulkan directly onto the SSD cache folder!
     cache_root = disk.parent / '.golden-cache'
     mesa_cache = cache_root / 'mesa'
+    rvg_cache = cache_root / 'reims-vgpu-vulkan'
     try:
         mesa_cache.mkdir(parents=True, exist_ok=True)
+        rvg_cache.mkdir(parents=True, exist_ok=True)
+        home_cache = Path.home() / '.cache'
+        home_cache.mkdir(parents=True, exist_ok=True)
+        rvg_link = home_cache / 'reims-vgpu-vulkan'
+        if rvg_link.is_symlink():
+            if rvg_link.resolve() != rvg_cache.resolve():
+                rvg_link.unlink()
+                rvg_link.symlink_to(rvg_cache)
+        elif rvg_link.is_dir():
+            for item in rvg_link.iterdir():
+                dst = rvg_cache / item.name
+                if not dst.exists():
+                    shutil.move(str(item), str(dst))
+            shutil.rmtree(rvg_link, ignore_errors=True)
+            rvg_link.symlink_to(rvg_cache)
+        elif not rvg_link.exists():
+            rvg_link.symlink_to(rvg_cache)
         use_persistent_cache = True
     except OSError:
         use_persistent_cache = False
@@ -444,6 +464,9 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     env['LD_LIBRARY_PATH'] = f'{ENGINE_DIR / "lib"}:{env.get("LD_LIBRARY_PATH", "")}'
     env['PATH'] = f'{ENGINE_DIR / "bin"}:{env.get("PATH", "")}'
     env.setdefault('RUST_LOG', 'info')
+    # Borderless fullscreen enables zero-copy direct scanout inside cage + lock 60 Hz pacing
+    env['REIMS_VGPU_WINDOW_BORDERLESS'] = '1'
+    env['REIMS_VGPU_WINDOW_REFRESH_RATE'] = '60'
     if use_persistent_cache:
         env['XDG_CACHE_HOME'] = str(cache_root)
         env['MESA_SHADER_CACHE_DIR'] = str(mesa_cache)
@@ -715,9 +738,10 @@ def throttle_menu() -> None:
         header('Performance & ThrottleStop Linux (ThinkPad E490 / Intel)')
         subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'status'], check=False)
         print('')
-        print('  [1] Aplicar Unthrottle agora (BD PROCHOT OFF + PL1 25W / PL2 29W + EPP Performance)')
+        print('  [1] Aplicar Unthrottle agora (BD PROCHOT OFF + PL1 25W / PL2 29W + EPP Performance + Boost iGPU)')
         print('  [2] Ajustar limites PL1 / PL2 (Watts)')
         print('  [3] Restaurar padrao da BIOS (ativar BD PROCHOT / powersave)')
+        print('  [4] Ajustar Volume do Audio Linux (padrao 135% / Boost ate 150%)')
         print('  [0] Voltar')
         ch = input('\n  Opcao: ').strip()
         if ch in ('0', '', 'q'):
@@ -741,6 +765,12 @@ def throttle_menu() -> None:
             subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'disable'], check=False)
             print('  [OK] Modo padrao restaurado.')
             time.sleep(1.2)
+        elif ch == '4':
+            pct = input('  Volume desejado em % (ex: 100, 135, 150) [135]: ').strip() or '135'
+            if pct.isdigit() and 10 <= int(pct) <= 150:
+                _ensure_audio_ready(int(pct) / 100.0)
+                print(f'  \033[32m[OK] Volume definido para {pct}%!\033[0m')
+                time.sleep(1.2)
 
 
 def diagnostics_menu() -> None:

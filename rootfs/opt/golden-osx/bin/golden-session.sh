@@ -39,7 +39,7 @@ fi
 sleep 0.3
 if command -v wpctl >/dev/null 2>&1; then
     wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 || true
-    wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.85 >/dev/null 2>&1 || true
+    wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 1.35 >/dev/null 2>&1 || true
 fi
 
 # Launch cage Wayland compositor hosting our lightweight foot terminal + GoldenOSX-OS TUI
