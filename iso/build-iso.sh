@@ -35,7 +35,6 @@ cat > "$CHROOT/etc/apt/sources.list" << 'EOF'
 deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware
 deb http://deb.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
 deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
-deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware
 EOF
 
 echo "=== [3/7] Installing Debian Trixie Wayland/KVM/Vulkan stack + official Linux 7.3+ kernel ==="
@@ -62,11 +61,7 @@ apt-get install -y --no-install-recommends \
     grub-efi-amd64 grub-efi-amd64-bin efibootmgr \
     ovmf pciutils usbutils iproute2 kmod procps htop nano
 
-# Upgrade Mesa Vulkan/GL/GBM/VA stack to Debian trixie-backports (Mesa 26.1+ — huge Intel ANV Vulkan perf & shader fixes!)
-echo "Upgrading Mesa Vulkan/Intel ANV stack to trixie-backports (Mesa 26.1+)..."
-apt-get install -y --no-install-recommends -t trixie-backports \
-    mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 libgbm1 libglx-mesa0 mesa-va-drivers || \
-    echo "WARN: Some trixie-backports Mesa packages fell back to Trixie default"
+# Keep Debian Trixie stable Mesa 25.0.x (proven zero GPU hangs on Intel UHD 620 Gen9.5; Mesa 26.1.6 causes ERROR_DEVICE_LOST!)
 dpkg -l mesa-vulkan-drivers | grep '^ii'
 
 # Pin Debian sid at low priority (100) and install ONLY linux-image-amd64/unstable (Linux 7.3+ >= 7.2)

@@ -386,6 +386,21 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
     except OSError:
         use_persistent_cache = False
 
+    # Auto-invalidate Mesa/Vulkan pipeline caches if Mesa driver version changed (prevents cross-Mesa corruption!)
+    try:
+        vk_info = subprocess.run(['vulkaninfo', '--summary'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+        drv_sig = '|'.join(ln.strip() for ln in vk_info.splitlines() if 'driverInfo' in ln)[:200]
+        sig_file = cache_root / '.mesa-driver-sig'
+        if drv_sig and sig_file.is_file() and sig_file.read_text(encoding='utf-8').strip() != drv_sig:
+            shutil.rmtree(mesa_cache, ignore_errors=True)
+            shutil.rmtree(home_cache_dst / 'mesa_shader_cache', ignore_errors=True)
+            shutil.rmtree(home_cache_dst / 'reims-vgpu-rt', ignore_errors=True)
+            mesa_cache.mkdir(parents=True, exist_ok=True)
+        if drv_sig:
+            sig_file.write_text(drv_sig + '\n', encoding='utf-8')
+    except Exception:
+        pass
+
     # Ensure KVM, ignore_msrs=1 (required by macOS XNU!), udmabuf permissions, and ThinkPad unthrottle right before launch
     subprocess.run(['sudo', '/opt/golden-osx/sys/golden-tune.sh'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -491,9 +506,9 @@ def launch_vm(vm: dict, override_gpu_mode: str | None = None) -> None:
             '  ts=$(date +%H:%M:%S); '
             '  cpu=$(awk "{printf \\"%d\\", \\$1/1000}" /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0); '
             '  gpu=$(cat /sys/class/drm/card*/gt_act_freq_mhz 2>/dev/null | head -n1 || echo 0); '
-            '  temp=$(awk "{printf \\"%d\\", \\$1/1000}" /sys/class/thermal/thermal_zone*/temp 2>/dev/null | head -n1 || echo 0); '
+            '  temp=$(for z in /sys/class/thermal/thermal_zone*; do grep -qiE "x86_pkg_temp|cpu" "$z/type" 2>/dev/null && { awk "{printf \\"%d\\", \\$1/1000}" "$z/temp"; break; }; done); '
             '  avail=$(awk "/MemAvailable:/ {printf \\"%d\\", \\$2/1024}" /proc/meminfo 2>/dev/null || echo 0); '
-            '  echo "$ts CPU=${cpu}MHz iGPU=${gpu}MHz Temp=${temp}C MemAvail=${avail}MB"; '
+            '  echo "$ts CPU=${cpu}MHz iGPU=${gpu}MHz Temp=${temp:-0}C MemAvail=${avail}MB"; '
             '  sleep 10; '
             'done'
         )
@@ -558,17 +573,18 @@ def import_windows_vms() -> dict | None:
             subprocess.run(['sudo', 'mkdir', '-p', str(mp)], check=False)
             mounted = False
             if fstype.lower() == 'ntfs':
-                ntfs_tries = [
-                    ['sudo', 'mount', '-t', 'ntfs3', '-o', 'rw,uid=1000,gid=1000,force', dev, str(mp)],
-                    ['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,remove_hiberfile', dev, str(mp)],
-                ]
-                for mcmd in ntfs_tries:
-                    if subprocess.run(mcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                        mounted = True
-                        break
+                # Strongly prefer fast in-kernel Linux 7.3 ntfs3 (5x-10x faster than FUSE ntfs-3g!).
+                # Run ntfsfix -d first if ntfs3 initially refuses a dirty volume, then retry ntfs3!
+                ntfs3_cmd = ['sudo', 'mount', '-t', 'ntfs3', '-o', 'rw,uid=1000,gid=1000,noatime,force', dev, str(mp)]
+                if subprocess.run(ntfs3_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    mounted = True
                 if not mounted:
                     subprocess.run(['sudo', 'ntfsfix', '-d', dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if subprocess.run(['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,remove_hiberfile', dev, str(mp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    if subprocess.run(ntfs3_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        mounted = True
+                if not mounted:
+                    # Final fallback: ntfs-3g with remove_hiberfile (if Windows used Fast Startup)
+                    if subprocess.run(['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000,noatime,big_writes,remove_hiberfile', dev, str(mp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                         mounted = True
                 if not mounted:
                     print(f'  [!] Nao foi possivel montar {dev} (NTFS). Dica: no Windows use REINICIAR (nao Desligar).')
