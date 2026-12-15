@@ -60,6 +60,7 @@ apt-get install -y --no-install-recommends -t unstable linux-image-amd64
 apt-get install -y --no-install-recommends \
     live-boot \
     systemd-sysv initramfs-tools \
+    dbus dbus-user-session libpam-systemd seatd polkitd \
     firmware-linux-free firmware-iwlwifi firmware-misc-nonfree intel-microcode \
     cage foot fonts-dejavu-core \
     mesa-vulkan-drivers libvulkan1 vulkan-tools libegl1 libgbm1 libgl1 libdrm2 \
@@ -107,9 +108,11 @@ groupadd -f kvm
 groupadd -f video
 groupadd -f render
 groupadd -f audio
+groupadd -f input
 groupadd -f netdev
 groupadd -f plugdev
-id -u golden >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,kvm,video,render,audio,netdev,plugdev golden
+groupadd -f _seatd
+id -u golden >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,kvm,video,render,audio,input,netdev,plugdev,_seatd golden
 echo "golden:golden" | chpasswd
 echo "root:golden" | chpasswd
 echo "golden ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-golden
@@ -135,6 +138,7 @@ chown golden:golden /home/golden/.bash_profile
 
 # Enable core lightweight services
 systemctl enable NetworkManager.service
+systemctl enable seatd.service || true
 systemctl enable golden-tune.service
 systemctl enable golden-throttle.service
 
@@ -174,12 +178,12 @@ set default=0
 set timeout=3
 
 menuentry "GoldenOSX-OS (Live — Linux 7.3+ KVM + reims-vgpu Vulkan 60 FPS)" {
-    linux /live/vmlinuz boot=live components quiet intel_iommu=on iommu=pt
+    linux /live/vmlinuz boot=live quiet intel_iommu=on iommu=pt
     initrd /live/initrd.img
 }
 
 menuentry "GoldenOSX-OS (Live — Verbose / Debug)" {
-    linux /live/vmlinuz boot=live components intel_iommu=on iommu=pt
+    linux /live/vmlinuz boot=live intel_iommu=on iommu=pt
     initrd /live/initrd.img
 }
 EOF
