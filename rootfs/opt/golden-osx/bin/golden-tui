@@ -215,6 +215,7 @@ def launch_vm(vm: dict) -> None:
     # Apply ThinkPad unthrottle immediately before launch
     subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], check=False)
 
+    disk_aio = 'threads' if str(disk).startswith('/mnt/golden-scan/') else 'io_uring'
     cmd = [
         str(qemu),
         '-L', str(fw_code.parent),
@@ -236,7 +237,7 @@ def launch_vm(vm: dict) -> None:
         '-device', 'ich9-ahci,id=sata,addr=0x2',
         '-drive', f'id=opencore,if=none,format=raw,snapshot=on,cache=writeback,file={oc_img}',
         '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
-        '-drive', f'id=disk,if=none,format=qcow2,cache=writeback,aio=io_uring,discard=unmap,file={disk}',
+        '-drive', f'id=disk,if=none,format=qcow2,cache=writeback,aio={disk_aio},discard=unmap,file={disk}',
         '-device', 'ide-hd,bus=sata.3,drive=disk,rotation_rate=1',
         '-netdev', 'user,id=net0,ipv6=off',
         '-device', f'virtio-net-pci,netdev=net0,id=net0,mac={mac},addr=0x3',
@@ -337,7 +338,11 @@ def import_windows_vms() -> None:
         ]
         seen_disks: set[Path] = set()
         for pat in patterns:
-            for vm_dir in mp.glob(pat):
+            try:
+                hits = list(mp.glob(pat))
+            except OSError:
+                hits = []
+            for vm_dir in hits:
                 disk = vm_dir / 'disk.qcow2'
                 oc = vm_dir / 'opencore.img'
                 if disk.is_file() and oc.is_file() and disk not in seen_disks:
@@ -348,7 +353,7 @@ def import_windows_vms() -> None:
         if not seen_disks:
             res = subprocess.run(
                 ['sudo', 'find', str(mp), '-maxdepth', '7', '-name', 'disk.qcow2', '-type', 'f'],
-                capture_output=True, text=True, stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             )
             for hit in res.stdout.splitlines():
                 disk = Path(hit.strip())
@@ -556,34 +561,40 @@ def main() -> int:
         print('')
         ch = input('  Escolha uma opcao: ').strip()
 
-        if ch == '1':
-            if default_vm:
-                launch_vm(default_vm)
-            else:
-                import_windows_vms()
-        elif ch == '2':
-            manage_vms_menu()
-        elif ch == '3':
-            subprocess.run(['nmtui'], check=False)
-        elif ch == '4':
-            throttle_menu()
-        elif ch == '5':
-            header('Atualizacao OTA (GitHub)')
-            rc = subprocess.run(['/opt/golden-osx/bin/golden-update.sh', 'manual']).returncode
-            if rc == 42:
-                os.environ['GOLDEN_SKIP_BOOT_UPDATE'] = '1'
-                os.execv(sys.executable, [sys.executable, __file__])
-            input('\n  Pressione ENTER para voltar...')
-        elif ch == '6':
-            subprocess.run(['/opt/golden-osx/bin/golden-install.sh'], check=False)
-        elif ch == '7':
-            diagnostics_menu()
-        elif ch == '8':
-            subprocess.run(['sudo', 'reboot'], check=False)
-            return 0
-        elif ch == '9':
-            subprocess.run(['sudo', 'poweroff'], check=False)
-            return 0
+        try:
+            if ch == '1':
+                if default_vm:
+                    launch_vm(default_vm)
+                else:
+                    import_windows_vms()
+            elif ch == '2':
+                manage_vms_menu()
+            elif ch == '3':
+                subprocess.run(['nmtui'], check=False)
+            elif ch == '4':
+                throttle_menu()
+            elif ch == '5':
+                header('Atualizacao OTA (GitHub)')
+                rc = subprocess.run(['/opt/golden-osx/bin/golden-update.sh', 'manual']).returncode
+                if rc == 42:
+                    os.environ['GOLDEN_SKIP_BOOT_UPDATE'] = '1'
+                    os.execv(sys.executable, [sys.executable, __file__])
+                input('\n  Pressione ENTER para voltar...')
+            elif ch == '6':
+                subprocess.run(['/opt/golden-osx/bin/golden-install.sh'], check=False)
+            elif ch == '7':
+                diagnostics_menu()
+            elif ch == '8':
+                subprocess.run(['sudo', 'reboot'], check=False)
+                return 0
+            elif ch == '9':
+                subprocess.run(['sudo', 'poweroff'], check=False)
+                return 0
+        except Exception as exc:
+            import traceback
+            print(f'\n  \033[31m[ERRO] {exc}\033[0m')
+            traceback.print_exc()
+            input('\n  Pressione ENTER para continuar sem fechar o painel...')
 
 
 if __name__ == '__main__':
