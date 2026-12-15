@@ -37,26 +37,12 @@ deb http://deb.debian.org/debian-security trixie-security main contrib non-free 
 deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
 EOF
 
-echo "=== [3/7] Configuring official Debian Linux 7.3+ kernel (sid pin >= 7.2 for reims-vgpu) ==="
+echo "=== [3/7] Installing Debian Trixie Wayland/KVM/Vulkan stack + official Linux 7.3+ kernel ==="
 chroot "$CHROOT" /bin/bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
 
-# Pin Debian sid at low priority (100) so only linux-image-amd64 (Linux 7.3.8+ >= 7.2) comes from sid
-cat > /etc/apt/sources.list.d/debian-sid-kernel.list << "SID"
-deb http://deb.debian.org/debian sid main contrib non-free non-free-firmware
-SID
-
-cat > /etc/apt/preferences.d/99-sid-kernel << "PIN"
-Package: *
-Pin: release a=unstable
-Pin-Priority: 100
-PIN
-
 apt-get update
-
-echo "Installing official Debian Linux 7.3+ kernel + minimal Wayland/KVM/Vulkan stack..."
-apt-get install -y --no-install-recommends -t unstable linux-image-amd64
-
+echo "Installing minimal Debian Trixie Wayland/KVM/Vulkan/PipeWire/ThinkPad stack..."
 apt-get install -y --no-install-recommends \
     live-boot \
     systemd-sysv initramfs-tools \
@@ -74,6 +60,21 @@ apt-get install -y --no-install-recommends \
     msr-tools zram-tools sudo curl ca-certificates tar xz-utils python3 \
     grub-efi-amd64 grub-efi-amd64-bin efibootmgr \
     ovmf pciutils usbutils iproute2 kmod procps htop nano
+
+# Pin Debian sid at low priority (100) and install ONLY linux-image-amd64/unstable (Linux 7.3+ >= 7.2)
+cat > /etc/apt/sources.list.d/debian-sid-kernel.list << "SID"
+deb http://deb.debian.org/debian sid main contrib non-free non-free-firmware
+SID
+
+cat > /etc/apt/preferences.d/99-sid-kernel << "PIN"
+Package: *
+Pin: release a=unstable
+Pin-Priority: 100
+PIN
+
+apt-get update
+echo "Installing official Debian Linux 7.3+ kernel (keeping Trixie userland intact)..."
+apt-get install -y --no-install-recommends linux-image-amd64/unstable
 
 # Verify installed kernel is >= 7.2 (required by reims-graphics-pci on Linux!)
 KVER=$(ls /lib/modules | sort -V | tail -n1)
