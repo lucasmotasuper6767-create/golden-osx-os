@@ -1,0 +1,6 @@
+artifacts/
+dist/
+*.iso
+*.sha256
+*.tar.gz
+__pycache__/

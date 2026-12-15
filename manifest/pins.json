@@ -1,0 +1,25 @@
+{
+  "name": "GoldenOSX-OS",
+  "version": "1.0.0",
+  "debian_suite": "trixie",
+  "kernel": {
+    "provider": "xanmod",
+    "package": "linux-xanmod-x64v3",
+    "min_version": "7.2.0",
+    "note": "XanMod MAIN (Linux 7.3+, x86-64-v3) satisfies reims-graphics-pci Linux >= 7.2 requirement with MGLRU, udmabuf, KVM, and low latency."
+  },
+  "reims_vgpu": {
+    "repo": "https://github.com/tqmane/reims-vgpu.git",
+    "branch": "fix/gg-metal-c9",
+    "commit": "000f4824e0b0d02b5a286965df8892234c9fb89e"
+  },
+  "defaults": {
+    "ram_mib_8gb_host": 4300,
+    "ram_mib_12gb_host": 6500,
+    "ram_mib_16gb_host": 8192,
+    "resolution": "1280x800",
+    "thinkpad_pl1_w": 25,
+    "thinkpad_pl2_w": 29,
+    "disable_bd_prochot": true
+  }
+}

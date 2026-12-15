@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""GoldenOSX-OS Terminal UI (Linux KVM + reims-vgpu Vulkan 60 FPS + OTA + ThinkPad Unthrottle)."""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE_DIR = Path('/opt/golden-osx')
+ENGINE_DIR = BASE_DIR / 'engine'
+DATA_DIR = Path('/var/lib/golden-osx')
+VMS_DIR = DATA_DIR / 'vms'
+LOGS_DIR = DATA_DIR / 'logs'
+VERSION_FILE = BASE_DIR / 'VERSION'
+THROTTLE_CONF = Path('/etc/golden-osx/throttle.conf')
+APPLE_OSK = 'ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc'
+
+
+def clear() -> None:
+    os.system('clear')
+
+
+def get_version() -> str:
+    try:
+        return VERSION_FILE.read_text(encoding='utf-8').strip()
+    except OSError:
+        return '1.0.0'
+
+
+def get_mem_info_mb() -> tuple[int, int]:
+    total = avail = 0
+    try:
+        for ln in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+            if ln.startswith('MemTotal:'):
+                total = int(ln.split()[1]) // 1024
+            elif ln.startswith('MemAvailable:'):
+                avail = int(ln.split()[1]) // 1024
+    except OSError:
+        pass
+    return total, avail
+
+
+def recommended_vm_ram_mb(host_total_mb: int) -> int:
+    """Smart RAM sizing: 4300 MB on 8 GB hosts (keeps ~3.5 GB for SSD cache + Vulkan VRAM)."""
+    if host_total_mb <= 9000:
+        return 4300
+    if host_total_mb <= 13500:
+        return 6500
+    return 8192
+
+
+def recommended_vcpus() -> int:
+    cnt = os.cpu_count() or 4
+    if cnt >= 8:
+        return 4
+    return max(2, cnt - 1)
+
+
+def get_cpu_mhz_and_temp() -> tuple[str, str]:
+    mhz = 'N/A'
+    temp = 'N/A'
+    try:
+        f = Path('/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq')
+        if f.is_file():
+            mhz = f'{int(f.read_text().strip()) // 1000} MHz'
+    except OSError:
+        pass
+    try:
+        for tz in sorted(Path('/sys/class/thermal').glob('thermal_zone*')):
+            t = (tz / 'type').read_text().strip().lower()
+            if any(k in t for k in ('x86_pkg_temp', 'cpu', 'acpitz')):
+                temp = f'{int((tz / "temp").read_text().strip()) // 1000}C'
+                break
+    except OSError:
+        pass
+    return mhz, temp
+
+
+def get_net_status() -> str:
+    try:
+        out = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show', 'scope', 'global'], text=True, stderr=subprocess.DEVNULL)
+        ips = [ln.split()[3].split('/')[0] for ln in out.splitlines() if len(ln.split()) >= 4]
+        return ', '.join(ips[:2]) if ips else 'Offline'
+    except Exception:
+        return 'Offline'
+
+
+def kernel_ge_72() -> tuple[bool, str]:
+    rel = platform.release()
+    m = re.match(r'^(\d+)\.(\d+)', rel)
+    if not m:
+        return False, rel
+    maj, mnr = int(m.group(1)), int(m.group(2))
+    return (maj > 7 or (maj == 7 and mnr >= 2)), rel
+
+
+def locate_qemu() -> Path | None:
+    for cand in (
+        ENGINE_DIR / 'bin' / 'qemu-system-x86_64',
+        Path('/usr/local/bin/qemu-system-x86_64'),
+        Path('/usr/bin/qemu-system-x86_64'),
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def locate_ovmf_code() -> Path | None:
+    for cand in (
+        ENGINE_DIR / 'share' / 'qemu' / 'edk2-x86_64-code.fd',
+        Path('/usr/share/OVMF/OVMF_CODE_4M.fd'),
+        Path('/usr/share/OVMF/OVMF_CODE.fd'),
+        Path('/usr/share/qemu/OVMF.fd'),
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def locate_reims_rom() -> Path | None:
+    for cand in (
+        ENGINE_DIR / 'share' / 'reims' / 'ReimsGraphics.rom',
+        ENGINE_DIR / 'share' / 'reims-vgpu' / 'ReimsGraphics.rom',
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def header(subtitle: str = '') -> None:
+    clear()
+    ver = get_version()
+    tot, avail = get_mem_info_mb()
+    mhz, temp = get_cpu_mhz_and_temp()
+    k_ok, k_rel = kernel_ge_72()
+    kvm_ok = Path('/dev/kvm').exists()
+    dma_ok = Path('/dev/udmabuf').exists()
+    net = get_net_status()
+
+    print('\033[36m' + '=' * 76 + '\033[0m')
+    print(f'\033[1;37m  GoldenOSX-OS v{ver}  |  Debian + cage + KVM + reims-vgpu (Vulkan 60 FPS)\033[0m')
+    if subtitle:
+        print(f'\033[33m  {subtitle}\033[0m')
+    print('\033[36m' + '=' * 76 + '\033[0m')
+    print(
+        f'  RAM: \033[32m{avail} MB livres\033[0m / {tot} MB   |  '
+        f'CPU: {mhz} ({temp})   |  Rede: {net}'
+    )
+    print(
+        f'  Kernel: {"\033[32m" if k_ok else "\033[31m"}{k_rel}\033[0m  |  '
+        f'KVM: {"\033[32mOK\033[0m" if kvm_ok else "\033[31mOFF\033[0m"}  |  '
+        f'udmabuf: {"\033[32mOK\033[0m" if dma_ok else "\033[33mOFF\033[0m"}'
+    )
+    print('\033[90m' + '-' * 76 + '\033[0m')
+
+
+def load_vms() -> list[dict]:
+    VMS_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for f in sorted(VMS_DIR.glob('*/vm.json')):
+        try:
+            d = json.loads(f.read_text(encoding='utf-8'))
+            d['_dir'] = str(f.parent)
+            out.append(d)
+        except Exception:
+            pass
+    return out
+
+
+def save_vm(meta: dict) -> None:
+    d = Path(meta['_dir'])
+    d.mkdir(parents=True, exist_ok=True)
+    clean = {k: v for k, v in meta.items() if not k.startswith('_')}
+    (d / 'vm.json').write_text(json.dumps(clean, indent=2) + '\n', encoding='utf-8')
+
+
+def launch_vm(vm: dict) -> None:
+    qemu = locate_qemu()
+    fw_code = locate_ovmf_code()
+    rom = locate_reims_rom()
+    if not qemu or not fw_code:
+        print('\n  \033[31m[ERRO] Engine QEMU ou firmware OVMF nao encontrado em /opt/golden-osx/engine.\033[0m')
+        input('  Pressione ENTER...')
+        return
+
+    vm_dir = Path(vm['_dir'])
+    disk = Path(vm.get('disk_path') or (vm_dir / 'disk.qcow2'))
+    oc_img = Path(vm.get('opencore_path') or (vm_dir / 'opencore.img'))
+    ovmf_vars = vm_dir / 'ovmf_vars.fd'
+    if not ovmf_vars.is_file():
+        ovmf_vars.write_bytes(bytes(540672))
+
+    if not disk.is_file() or not oc_img.is_file():
+        print(f'\n  \033[31m[ERRO] Arquivo nao encontrado:\033[0m\n    Disk: {disk}\n    OC:   {oc_img}')
+        input('  Pressione ENTER...')
+        return
+
+    mem_mb = int(vm.get('memory_mib', recommended_vm_ram_mb(get_mem_info_mb()[0])))
+    cpus = int(vm.get('cpus', recommended_vcpus()))
+    res = str(vm.get('resolution', '1280x800'))
+    mac = str(vm.get('mac', f'52:54:00:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}'))
+    gpu_mode = str(vm.get('gpu_mode', 'reims-vgpu'))
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    serial_log = LOGS_DIR / f'{vm["id"]}-serial.log'
+    stderr_log = LOGS_DIR / f'{vm["id"]}-qemu-stderr.log'
+
+    # Apply ThinkPad unthrottle immediately before launch
+    subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], check=False)
+
+    cmd = [
+        str(qemu),
+        '-L', str(fw_code.parent),
+        '-name', f'golden-osx-{vm["id"]}-{vm["name"]}',
+        '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
+        '-accel', 'kvm',
+        '-cpu', 'Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
+        '-smp', f'{cpus},sockets=1,cores={cpus},threads=1',
+        '-m', f'{mem_mb}M',
+        '-object', f'memory-backend-memfd,id=ram,size={mem_mb}M,share=on',
+        '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
+        '-global', 'ICH9-LPC.disable_s3=1',
+        '-global', 'ICH9-LPC.disable_s4=1',
+        '-device', 'pcie-root-port,bus=pcie.0,addr=0x1,slot=1,speed=16,width=32',
+        '-device', f'isa-applesmc,osk={APPLE_OSK}',
+        '-drive', f'if=pflash,format=raw,readonly=on,file={fw_code}',
+        '-drive', f'if=pflash,format=raw,file={ovmf_vars}',
+        '-smbios', 'type=2',
+        '-device', 'ich9-ahci,id=sata,addr=0x2',
+        '-drive', f'id=opencore,if=none,format=raw,snapshot=on,cache=writeback,file={oc_img}',
+        '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
+        '-drive', f'id=disk,if=none,format=qcow2,cache=writeback,aio=io_uring,discard=unmap,file={disk}',
+        '-device', 'ide-hd,bus=sata.3,drive=disk,rotation_rate=1',
+        '-netdev', 'user,id=net0,ipv6=off',
+        '-device', f'virtio-net-pci,netdev=net0,id=net0,mac={mac},addr=0x3',
+        '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on',
+        '-device', 'usb-kbd,id=kbd,bus=xhci.0',
+        '-device', 'usb-tablet,id=tablet,bus=xhci.0',
+        '-audiodev', 'pa,id=snd0',
+        '-device', 'virtio-sound-pci,id=audio,audiodev=snd0,addr=0x7,streams=1,x-ascending-capabilities=on',
+        '-serial', f'file:{serial_log}',
+    ]
+
+    if gpu_mode == 'reims-vgpu' and rom:
+        # Native Wayland/Vulkan zero-copy window managed directly by reims-graphics-pci inside cage!
+        cmd += [
+            '-vga', 'none',
+            '-device', f'reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,displays=1,resolution={res},romfile={rom}',
+            '-display', 'none',
+        ]
+    else:
+        cmd += ['-vga', 'std', '-display', 'gtk']
+
+    print(f'\n  \033[32mIniciando [{vm["id"]}] {vm["name"]} ({mem_mb} MB RAM, {cpus} vCPUs, {gpu_mode}, KVM + udmabuf)...\033[0m')
+    print(f'  Log de GPU/QEMU: {stderr_log}')
+    print('  (Quando voce desligar o macOS 27, voltara automaticamente para este menu!)\n')
+
+    env = os.environ.copy()
+    env['LD_LIBRARY_PATH'] = f'{ENGINE_DIR / "lib"}:{env.get("LD_LIBRARY_PATH", "")}'
+    env['PATH'] = f'{ENGINE_DIR / "bin"}:{env.get("PATH", "")}'
+
+    with stderr_log.open('wb') as ferr:
+        rc = subprocess.run(cmd, env=env, stderr=ferr).returncode
+
+    if rc != 0:
+        print(f'\n  \033[31m[ERRO] QEMU encerrou com codigo {rc}. Ultimas linhas do log:\033[0m')
+        tail = stderr_log.read_text(encoding='utf-8', errors='replace').splitlines()[-15:]
+        for ln in tail:
+            print(f'    {ln}')
+        input('\n  Pressione ENTER para voltar...')
+
+
+def import_windows_vms() -> None:
+    header('Importar VM macOS 27 da Particao Windows / Disco Local')
+    print('  Procurando particoes NTFS/ext4 com disk.qcow2 + opencore.img...\n')
+    mnt_base = Path('/mnt/golden-scan')
+    subprocess.run(['sudo', 'mkdir', '-p', str(mnt_base)], check=False)
+
+    found: list[tuple[Path, Path, str]] = []
+    out = subprocess.check_output(['lsblk', '-rnpo', 'NAME,FSTYPE,MOUNTPOINT'], text=True)
+    for ln in out.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) < 2:
+            continue
+        dev, fstype = parts[0], parts[1]
+        mp = Path(parts[2]) if len(parts) >= 3 and parts[2] else None
+        if fstype not in ('ntfs', 'ext4', 'btrfs', 'exfat'):
+            continue
+        if mp is None:
+            mp = mnt_base / Path(dev).name
+            subprocess.run(['sudo', 'mkdir', '-p', str(mp)], check=False)
+            m_cmd = ['sudo', 'mount', '-t', 'ntfs-3g', '-o', 'rw,uid=1000,gid=1000', dev, str(mp)] if fstype == 'ntfs' else ['sudo', 'mount', dev, str(mp)]
+            if subprocess.run(m_cmd, stderr=subprocess.DEVNULL).returncode != 0:
+                continue
+
+        # Search common gg-reims locations on mounted partitions
+        patterns = [
+            'Users/*/.gemini/antigravity/scratch/gg-reims/vms/*',
+            'gg-reims/vms/*',
+            'vms/*',
+        ]
+        for pat in patterns:
+            for vm_dir in mp.glob(pat):
+                disk = vm_dir / 'disk.qcow2'
+                oc = vm_dir / 'opencore.img'
+                if disk.is_file() and oc.is_file():
+                    found.append((disk, oc, f'{dev} ({fstype})'))
+
+    if not found:
+        print('  [!] Nenhuma VM gg-reims encontrada automaticamente.')
+        d_in = input('  Caminho manual para disk.qcow2 (ou ENTER para voltar): ').strip()
+        if not d_in:
+            return
+        o_in = input('  Caminho manual para opencore.img: ').strip()
+        if Path(d_in).is_file() and Path(o_in).is_file():
+            found.append((Path(d_in), Path(o_in), 'manual'))
+        else:
+            print('  [ERRO] Arquivos nao encontrados.')
+            input('  Pressione ENTER...')
+            return
+
+    for idx, (disk, oc, src) in enumerate(found, 1):
+        gb = disk.stat().st_size / (1024 ** 3)
+        print(f'  [{idx}] {disk.parent.name}  ({gb:.1f} GB)  em {src}')
+        print(f'      {disk}')
+
+    sel = input('\n  Escolha o numero para vincular (ou 0 para cancelar): ').strip()
+    if not sel.isdigit() or int(sel) < 1 or int(sel) > len(found):
+        return
+    disk, oc, _ = found[int(sel) - 1]
+
+    print('\n  Modo de uso:')
+    print('    [1] Usar direto da particao atual (INSTANTANEO — ideal para testar no pendrive!)')
+    print('    [2] Copiar disk.qcow2 + opencore.img para o SSD Linux (/var/lib/golden-osx/vms/)')
+    mode = input('  Escolha [1]: ').strip() or '1'
+
+    vm_id = 10
+    existing_ids = {int(v['id']) for v in load_vms()}
+    while vm_id in existing_ids:
+        vm_id += 1
+    vm_name = disk.parent.name.split('-', 1)[-1] or 'macos27'
+    vm_dir = VMS_DIR / f'{vm_id}-{vm_name}'
+    vm_dir.mkdir(parents=True, exist_ok=True)
+
+    disk_dst = disk
+    oc_dst = oc
+    if mode == '2':
+        print('  Copiando disk.qcow2 e opencore.img (aguarde)...')
+        disk_dst = vm_dir / 'disk.qcow2'
+        oc_dst = vm_dir / 'opencore.img'
+        shutil.copy2(oc, oc_dst)
+        subprocess.run(['rsync', '-ah', '--info=progress2', str(disk), str(disk_dst)], check=True)
+
+    host_mb, _ = get_mem_info_mb()
+    meta = {
+        '_dir': str(vm_dir),
+        'id': vm_id,
+        'name': vm_name,
+        'os': 'macOS 27 Golden Gate (26B131)',
+        'cpus': recommended_vcpus(),
+        'memory_mib': recommended_vm_ram_mb(host_mb),
+        'resolution': '1280x800',
+        'gpu_mode': 'reims-vgpu',
+        'mac': f'52:54:00:{secrets.token_hex(1)}:{secrets.token_hex(1)}:{secrets.token_hex(1)}',
+        'disk_path': str(disk_dst),
+        'opencore_path': str(oc_dst),
+    }
+    save_vm(meta)
+    print(f'\n  \033[32m[OK] VM [{vm_id}] {vm_name} pronta! (RAM auto: {meta["memory_mib"]} MB, {meta["cpus"]} vCPUs)\033[0m')
+    input('  Pressione ENTER para voltar...')
+
+
+def manage_vms_menu() -> None:
+    while True:
+        header('Gerenciar VMs macOS 27')
+        vms = load_vms()
+        if vms:
+            for v in vms:
+                print(f'  [{v["id"]}] {v["name"]:<14} | {v["cpus"]} vCPU | {v["memory_mib"]} MB | {v["resolution"]} | {v["gpu_mode"]}')
+                print(f'       Disco: {v.get("disk_path", v["_dir"] + "/disk.qcow2")}')
+        else:
+            print('  Nenhuma VM configurada ainda. Use [I] para importar do Windows em 1 clique!')
+        print('')
+        print('  [I] Importar VM macOS 27 pronta do Windows (NTFS / Disco Local)')
+        print('  [E] Editar RAM / vCPU / Resolucao / GPU de uma VM')
+        print('  [D] Remover entrada de uma VM (nao apaga disk.qcow2 externo)')
+        print('  [0] Voltar')
+        ch = input('\n  Opcao: ').strip().lower()
+        if ch in ('0', '', 'q'):
+            return
+        if ch == 'i':
+            import_windows_vms()
+        elif ch == 'e' and vms:
+            vid = input('  ID da VM: ').strip()
+            target = next((v for v in vms if str(v['id']) == vid), None)
+            if not target:
+                continue
+            r = input(f'  RAM em MB [{target["memory_mib"]}]: ').strip()
+            if r.isdigit() and int(r) >= 2048:
+                target['memory_mib'] = int(r)
+            c = input(f'  vCPUs [{target["cpus"]}]: ').strip()
+            if c.isdigit() and int(c) >= 1:
+                target['cpus'] = int(c)
+            res = input(f'  Resolucao [{target["resolution"]}]: ').strip()
+            if re.match(r'^\d+x\d+$', res):
+                target['resolution'] = res
+            g = input(f'  GPU (reims-vgpu / std) [{target["gpu_mode"]}]: ').strip()
+            if g in ('reims-vgpu', 'std'):
+                target['gpu_mode'] = g
+            save_vm(target)
+            print('  [OK] Salvo!')
+            time.sleep(1)
+        elif ch == 'd' and vms:
+            vid = input('  ID da VM para remover da lista: ').strip()
+            target = next((v for v in vms if str(v['id']) == vid), None)
+            if target:
+                shutil.rmtree(target['_dir'], ignore_errors=True)
+                print('  [OK] Removida da lista.')
+                time.sleep(1)
+
+
+def throttle_menu() -> None:
+    while True:
+        header('Performance & ThrottleStop Linux (ThinkPad E490 / Intel)')
+        subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'status'], check=False)
+        print('')
+        print('  [1] Aplicar Unthrottle agora (BD PROCHOT OFF + PL1 25W / PL2 29W + EPP Performance)')
+        print('  [2] Ajustar limites PL1 / PL2 (Watts)')
+        print('  [3] Restaurar padrao da BIOS (ativar BD PROCHOT / powersave)')
+        print('  [0] Voltar')
+        ch = input('\n  Opcao: ').strip()
+        if ch in ('0', '', 'q'):
+            return
+        if ch == '1':
+            subprocess.run(['sudo', 'sed', '-i', 's/^ENABLE_UNTHROTTLE=.*/ENABLE_UNTHROTTLE=1/', str(THROTTLE_CONF)], check=False)
+            subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], check=False)
+            print('  \033[32m[OK] Unthrottle aplicado!\033[0m')
+            time.sleep(1.2)
+        elif ch == '2':
+            pl1 = input('  Novo PL1 em Watts [25]: ').strip() or '25'
+            pl2 = input('  Novo PL2 em Watts [29]: ').strip() or '29'
+            if pl1.isdigit() and pl2.isdigit():
+                subprocess.run(['sudo', 'sed', '-i', f's/^PL1_WATTS=.*/PL1_WATTS={pl1}/', str(THROTTLE_CONF)], check=False)
+                subprocess.run(['sudo', 'sed', '-i', f's/^PL2_WATTS=.*/PL2_WATTS={pl2}/', str(THROTTLE_CONF)], check=False)
+                subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'apply'], check=False)
+                print(f'  \033[32m[OK] PL1={pl1}W / PL2={pl2}W aplicados!\033[0m')
+                time.sleep(1.2)
+        elif ch == '3':
+            subprocess.run(['sudo', 'sed', '-i', 's/^ENABLE_UNTHROTTLE=.*/ENABLE_UNTHROTTLE=0/', str(THROTTLE_CONF)], check=False)
+            subprocess.run(['sudo', '/opt/golden-osx/sys/golden-throttle.sh', 'disable'], check=False)
+            print('  [OK] Modo padrao restaurado.')
+            time.sleep(1.2)
+
+
+def diagnostics_menu() -> None:
+    header('Diagnostico & Logs')
+    print('  [1] Ver GPU Vulkan (vulkaninfo --summary)')
+    print('  [2] Ver ultimo log da VM (qemu-stderr.log)')
+    print('  [3] Abrir terminal Bash completo')
+    print('  [0] Voltar')
+    ch = input('\n  Opcao: ').strip()
+    if ch == '1':
+        clear()
+        subprocess.run(['vulkaninfo', '--summary'], check=False)
+        input('\n  Pressione ENTER...')
+    elif ch == '2':
+        logs = sorted(LOGS_DIR.glob('*-qemu-stderr.log'), key=lambda p: p.stat().st_mtime, reverse=True)
+        if logs:
+            clear()
+            print(f'=== {logs[0]} (ultimas 45 linhas) ===\n')
+            for ln in logs[0].read_text(encoding='utf-8', errors='replace').splitlines()[-45:]:
+                print(ln)
+        else:
+            print('  Nenhum log ainda.')
+        input('\n  Pressione ENTER...')
+    elif ch == '3':
+        clear()
+        print('  Digite "exit" para voltar ao menu GoldenOSX-OS.\n')
+        subprocess.run(['/bin/bash'], check=False)
+
+
+def main() -> int:
+    # Automatic OTA update check BEFORE launching the main menu!
+    if os.environ.get('GOLDEN_SKIP_BOOT_UPDATE') != '1':
+        rc = subprocess.run(['/opt/golden-osx/bin/golden-update.sh', '--check-boot']).returncode
+        if rc == 42:
+            os.environ['GOLDEN_SKIP_BOOT_UPDATE'] = '1'
+            os.execv(sys.executable, [sys.executable, __file__])
+
+    while True:
+        header('Painel Principal')
+        vms = load_vms()
+        default_vm = vms[0] if vms else None
+        if default_vm:
+            print(f'  \033[1;32m[1] Iniciar {default_vm["name"]} ({default_vm["memory_mib"]} MB RAM, {default_vm["cpus"]} vCPUs, {default_vm["gpu_mode"]})\033[0m')
+        else:
+            print('  \033[1;33m[1] Importar sua VM macOS 27 do Windows (primeiro uso — 1 clique!)\033[0m')
+        print('  [2] Gerenciar VMs (Importar / Editar RAM, vCPU, Resolucao)')
+        print('  [3] Wi-Fi & Rede (nmtui)')
+        print('  [4] Performance & ThrottleStop Linux (BD PROCHOT / PL1-PL2)')
+        print('  [5] Verificar & Instalar Atualizacoes (OTA GitHub)')
+        print('  [6] Instalar GoldenOSX-OS no SSD (Dual-Boot UEFI)')
+        print('  [7] Diagnostico / Logs Vulkan / Shell Bash')
+        print('  [8] Reiniciar   |   [9] Desligar')
+        print('')
+        ch = input('  Escolha uma opcao: ').strip()
+
+        if ch == '1':
+            if default_vm:
+                launch_vm(default_vm)
+            else:
+                import_windows_vms()
+        elif ch == '2':
+            manage_vms_menu()
+        elif ch == '3':
+            subprocess.run(['nmtui'], check=False)
+        elif ch == '4':
+            throttle_menu()
+        elif ch == '5':
+            header('Atualizacao OTA (GitHub)')
+            rc = subprocess.run(['/opt/golden-osx/bin/golden-update.sh', 'manual']).returncode
+            if rc == 42:
+                os.environ['GOLDEN_SKIP_BOOT_UPDATE'] = '1'
+                os.execv(sys.executable, [sys.executable, __file__])
+            input('\n  Pressione ENTER para voltar...')
+        elif ch == '6':
+            subprocess.run(['/opt/golden-osx/bin/golden-install.sh'], check=False)
+        elif ch == '7':
+            diagnostics_menu()
+        elif ch == '8':
+            subprocess.run(['sudo', 'reboot'], check=False)
+            return 0
+        elif ch == '9':
+            subprocess.run(['sudo', 'poweroff'], check=False)
+            return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

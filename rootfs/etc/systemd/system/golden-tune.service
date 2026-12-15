@@ -1,0 +1,11 @@
+[Unit]
+Description=GoldenOSX-OS KVM, udmabuf, MGLRU, and zram Host Tuner
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/golden-osx/sys/golden-tune.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

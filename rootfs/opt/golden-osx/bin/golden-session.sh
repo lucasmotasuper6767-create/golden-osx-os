@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# GoldenOSX-OS Wayland Kiosk Session (cage + ultra-light foot terminal -> golden-tui)
+set -u
+
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+export XDG_SESSION_TYPE=wayland
+export WLR_NO_HARDWARE_CURSORS=0
+export MOZ_ENABLE_WAYLAND=1
+export GDK_BACKEND=wayland
+export SDL_VIDEODRIVER=wayland
+export QT_QPA_PLATFORM=wayland
+
+# Start PipeWire audio daemon if installed
+if command -v pipewire >/dev/null 2>&1 && ! pgrep -u "$(id -u)" pipewire >/dev/null 2>&1; then
+    pipewire >/tmp/pipewire.log 2>&1 &
+    sleep 0.3
+    command -v pipewire-pulse >/dev/null 2>&1 && pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+    command -v wireplumber >/dev/null 2>&1 && wireplumber >/tmp/wireplumber.log 2>&1 &
+fi
+
+# Launch cage Wayland compositor hosting our lightweight foot terminal + GoldenOSX-OS TUI
+if command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1; then
+    exec cage -s -- foot \
+        -f "DejaVu Sans Mono:size=11" \
+        -o colors.background=0d1117 \
+        -o colors.foreground=e6edf3 \
+        -o pad=14x10 \
+        /opt/golden-osx/bin/golden-tui
+else
+    exec /opt/golden-osx/bin/golden-tui
+fi
