@@ -155,6 +155,21 @@ mksquashfs "$CHROOT" "$ISO_ROOT/live/filesystem.squashfs" -comp zstd -Xcompressi
 
 echo "=== [6/7] Creating UEFI GRUB bootloader (EFIBOOT) ==="
 cat > "$ISO_ROOT/boot/grub/grub.cfg" << 'EOF'
+insmod all_video
+insmod part_gpt
+insmod part_msdos
+insmod iso9660
+insmod fat
+insmod search
+insmod search_label
+insmod search_fs_file
+insmod linux
+
+search --no-floppy --set=root --file /live/vmlinuz
+if [ ! -f /live/vmlinuz ]; then
+    search --no-floppy --set=root --label GOLDENOSX_OS
+fi
+
 set default=0
 set timeout=3
 
@@ -176,6 +191,7 @@ mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT
 grub-mkstandalone \
     --format=x86_64-efi \
     --output="$WORK/BOOTX64.EFI" \
+    --modules="part_gpt part_msdos iso9660 fat ext2 search search_label search_fs_file linux normal configfile all_video" \
     --locales="" --fonts="" \
     "boot/grub/grub.cfg=$ISO_ROOT/boot/grub/grub.cfg"
 mcopy -i "$EFI_IMG" "$WORK/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
