@@ -1,0 +1,303 @@
+name: Probe macOS 27.2.1 (26B8132 PROLED XDR)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe-26b8132:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check runner environment and disk space
+        run: |
+          sw_vers
+          xcrun clang --version | head -2
+          python3 --version
+          df -h
+
+      - name: Checkout reims-golden-gate, hao-patcher, hao-runtime and tools
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work"
+          mkdir -p "$WORK/out" "$WORK/downloads"
+          git clone --depth 1 https://github.com/tqmane/reims-golden-gate.git "$WORK/rgg"
+          git clone https://github.com/lythka/hao-patcher.git "$WORK/hao-patcher"
+          git -C "$WORK/hao-patcher" checkout dde50c388e6e87c9dc7d1c97c12ddd36e74bc3fc
+          git clone --branch reims-golden-gate-electron --depth 1 https://github.com/tqmane/hao-runtime.git "$WORK/hao-runtime"
+
+          curl -fL -sS -o "$WORK/downloads/ipsw.tar.gz" \
+            "https://github.com/blacktop/ipsw/releases/download/v3.1.737/ipsw_3.1.737_macOS_universal.tar.gz"
+          tar -xzf "$WORK/downloads/ipsw.tar.gz" -C "$WORK" ipsw
+          chmod +x "$WORK/ipsw"
+
+          curl -fL -sS -o "$WORK/downloads/hao-runtime-26B131-public.tar.gz" \
+            "https://github.com/lythka/hao-runtime/releases/download/v0.0.1-beta.1/hao-runtime-26B131-497f12609b76-public.tar.gz"
+          mkdir -p "$WORK/hao-pub"
+          tar -xzf "$WORK/downloads/hao-runtime-26B131-public.tar.gz" -C "$WORK/hao-pub" --strip-components=1
+
+      - name: Stream 26B8132 filesystem.dmg and inspect MenuBarAgent + kernel + dyld
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work"
+          REPORT="$WORK/out/report.txt"
+          IPSW_URL="https://updates.cdn-apple.com/2026FallFCS/ca5a1489-416d-4d75-a33a-0214da765fd7/UniversalMac_27.2.1_26B8132_Restore.ipsw"
+          mkdir -p "$WORK/mnt-sys"
+          cleanup() { hdiutil detach "$WORK/mnt-sys" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          echo "=== 1. STREAM FILESYSTEM.DMG (26B8132 k114cap) ===" | tee -a "$REPORT"
+          python3 -I "$WORK/rgg/tools/stream_ipsw_role.py" \
+            --patcher "$WORK/hao-patcher" \
+            --ipsw "$IPSW_URL" \
+            --board k114cap \
+            --role filesystem \
+            --ipsw-tool "$WORK/ipsw" \
+            --out "$WORK/filesystem.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$WORK/mnt-sys" "$WORK/filesystem.dmg"
+
+          SYSROOT="$(find "$WORK/mnt-sys" -maxdepth 3 -type d -name 'System' | head -n1 | xargs dirname)"
+          echo "SYSROOT=$SYSROOT" | tee -a "$REPORT"
+          cat "$SYSROOT/System/Library/CoreServices/SystemVersion.plist" | tee -a "$REPORT"
+
+          echo "=== 2. KERNEL CHECK ===" | tee -a "$REPORT"
+          if [[ -f "$SYSROOT/System/Library/Kernels/kernel" ]]; then
+            cp "$SYSROOT/System/Library/Kernels/kernel" "$WORK/kernel_26B8132"
+            shasum -a 256 "$WORK/kernel_26B8132" | tee -a "$REPORT"
+          else
+            echo "WARNING: System/Library/Kernels/kernel NOT FOUND in filesystem.dmg! Listing Kernels:" | tee -a "$REPORT"
+            ls -la "$SYSROOT/System/Library/Kernels" 2>&1 | tee -a "$REPORT" || true
+          fi
+
+          echo "=== 3. MENUBARAGENT DYNAMIC ISLAND CHECK ===" | tee -a "$REPORT"
+          MBA="$SYSROOT/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+          if [[ -f "$MBA" ]]; then
+            ls -lh "$MBA" | tee -a "$REPORT"
+            shasum -a 256 "$MBA" | tee -a "$REPORT"
+            file "$MBA" | tee -a "$REPORT"
+            python3 - "$MBA" <<'PY' | tee -a "$REPORT"
+          import re, sys
+          data = open(sys.argv[1], 'rb').read()
+          for pat in (b'DisplayApertureStyle', b'DynamicIsland', b'dynamicIsland', b'SystemAperture', b'ShowSoftwareNotch', b'ApertureStyle', b'PROLED', b'proled', b'island', b'pill'):
+              hits = [m.start() for m in re.finditer(re.escape(pat), data)]
+              print(f"  pattern {pat.decode()!r}: {len(hits)} hits")
+              for pos in hits[:6]:
+                  ctx = data[max(0, pos-32):min(len(data), pos+96)]
+                  txt = ''.join(chr(b) if 32 <= b < 127 else '.' for b in ctx)
+                  print(f"    @0x{pos:x}: {txt}")
+          PY
+          else
+            echo "MenuBarAgent not found at expected path" | tee -a "$REPORT"
+          fi
+
+          echo "=== 4. FEATURE FLAGS (ISLAND / APERTURE / MENUBAR / LIVEACTIVITIES) ===" | tee -a "$REPORT"
+          grep -rliE "island|aperture|proled|menubar|liveactivit|notch" "$SYSROOT/System/Library/FeatureFlags" 2>/dev/null | sort | head -40 | tee -a "$REPORT" || true
+          for pf in $(grep -rliE "island|aperture|proled|menubaragent|liveactivit" "$SYSROOT/System/Library/FeatureFlags/Domain" 2>/dev/null | sort | head -12); do
+            echo "--- $pf ---" | tee -a "$REPORT"
+            plutil -p "$pf" 2>/dev/null | head -80 | tee -a "$REPORT" || true
+          done
+
+          echo "=== 5. DYLD IGNITION FIX CHECK ===" | tee -a "$REPORT"
+          python3 "$WORK/hao-runtime/tools/dyld-ignition-fix.py" "$SYSROOT/usr/lib/dyld" "$WORK/dyld_26B8132_fixed" 2>&1 | tee -a "$REPORT" || echo "dyld-ignition-fix FAILED" | tee -a "$REPORT"
+          ls -lh "$WORK/dyld_26B8132_fixed" 2>&1 | tee -a "$REPORT" || true
+
+          echo "=== 6. CHECK ARM64-ONLY PROGRAMS COUNT VS 26B131 ===" | tee -a "$REPORT"
+          python3 - "$SYSROOT" "$WORK/hao-pub/payload/embed/manifest.json" <<'PY' | tee -a "$REPORT"
+          import json, hashlib, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          m = json.loads(Path(sys.argv[2]).read_text())
+          entries = m.get('entries', m) if isinstance(m, dict) else m
+          print("26B131 embed manifest type:", type(entries).__name__, "len:", len(entries))
+          sample = list(entries.items())[:3] if isinstance(entries, dict) else entries[:3]
+          print("Sample:", str(sample)[:300])
+          PY
+
+          hdiutil detach "$WORK/mnt-sys"
+          rm -f "$WORK/filesystem.dmg"
+          df -h
+
+      - name: Stream 26B8132 rosetta.dmg and check x86_64 dyld_shared_cache + interface units + WindowServer
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/work"
+          REPORT="$WORK/out/report.txt"
+          IPSW_URL="https://updates.cdn-apple.com/2026FallFCS/ca5a1489-416d-4d75-a33a-0214da765fd7/UniversalMac_27.2.1_26B8132_Restore.ipsw"
+          mkdir -p "$WORK/mnt-ros"
+          cleanup() { hdiutil detach "$WORK/mnt-ros" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          echo "=== 7. STREAM ROSETTA.DMG (26B8132 k114cap) ===" | tee -a "$REPORT"
+          python3 -I "$WORK/rgg/tools/stream_ipsw_role.py" \
+            --patcher "$WORK/hao-patcher" \
+            --ipsw "$IPSW_URL" \
+            --board k114cap \
+            --role rosetta \
+            --ipsw-tool "$WORK/ipsw" \
+            --out "$WORK/rosetta.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$WORK/mnt-ros" "$WORK/rosetta.dmg"
+
+          ROS_DSC="$(find "$WORK/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
+          echo "ROS_DSC=$ROS_DSC" | tee -a "$REPORT"
+
+          echo "=== 8. DYLD SHARED CACHE UUID & HAO INTERFACE UNITS MATCH ===" | tee -a "$REPORT"
+          "$WORK/ipsw" dyld info -l "$ROS_DSC" > "$WORK/dsc_list.txt"
+          head -25 "$WORK/dsc_list.txt" | tee -a "$REPORT"
+          python3 - "$WORK/dsc_list.txt" "$WORK/hao-pub/payload/root/usr/lib/hao/if" <<'PY' | tee -a "$REPORT"
+          import re, sys
+          from pathlib import Path
+          txt = Path(sys.argv[1]).read_text(errors='replace')
+          if_dir = Path(sys.argv[2])
+          # Parse header UUID
+          for ln in txt.splitlines()[:25]:
+              if 'UUID' in ln or 'uuid' in ln:
+                  print("Header:", ln.strip())
+          # Parse dylib UUIDs
+          dsc_uuids = {}
+          for ln in txt.splitlines():
+              m = re.search(r'([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\s+(/\S+)', ln)
+              if m:
+                  u_nodash = m.group(1).replace('-', '').upper()
+                  dsc_uuids[u_nodash] = (m.group(1).upper(), m.group(2))
+          print(f"Total dylibs parsed from 26B8132 DSC: {len(dsc_uuids)}")
+          for key in ('SkyLight', 'QuartzCore', 'CoreDisplay', 'libsystem_kernel.dylib', 'Metal.framework/Versions/A/Metal', 'Security.framework/Versions/A/Security'):
+              for u, (ud, path) in dsc_uuids.items():
+                  if path.endswith(key):
+                      print(f"  {key}: {ud} ({path})")
+          # Check hao/if/<uuid> matches!
+          unit_files = [p.name for p in if_dir.iterdir() if p.is_file() and re.fullmatch(r'[0-9A-Fa-f]{32}', p.name)]
+          matched = [u for u in unit_files if u.upper() in dsc_uuids]
+          missing = [u for u in unit_files if u.upper() not in dsc_uuids]
+          print(f"hao/if interface units: {len(matched)} / {len(unit_files)} MATCHED ({len(missing)} missing)")
+          if missing[:15]:
+              print("Sample missing unit UUIDs:", missing[:15])
+          PY
+
+          echo "=== 9. KERNEL REPAIRS + INTELCOMMPAGE.KEXT BUILD TEST FOR 26B8132 ===" | tee -a "$REPORT"
+          if [[ ! -f "$WORK/kernel_26B8132" ]]; then
+            echo "Fetching 26B8132 KDK for x86_64 kernel..." | tee -a "$REPORT"
+            curl -fL -sS -o "$WORK/kdk_26B8132.dmg" \
+              "https://github.com/dortania/KdkSupportPkg/releases/download/26B8132/Kernel_Debug_Kit_27.2.1_build_26B8132.dmg"
+            mkdir -p "$WORK/mnt-kdk27"
+            hdiutil attach -readonly -nobrowse -mountpoint "$WORK/mnt-kdk27" "$WORK/kdk_26B8132.dmg"
+            pkgutil --expand-full "$WORK/mnt-kdk27/KernelDebugKit.pkg" "$WORK/kdk27-exp"
+            cp "$(find "$WORK/kdk27-exp" -path '*/System/Library/Kernels/kernel' | head -n1)" "$WORK/kernel_26B8132"
+            hdiutil detach "$WORK/mnt-kdk27"
+            rm -rf "$WORK/kdk_26B8132.dmg" "$WORK/kdk27-exp"
+          fi
+          shasum -a 256 "$WORK/kernel_26B8132" | tee -a "$REPORT"
+
+          # Fetch Tahoe 25G342 donor KDK
+          curl -fL -sS -o "$WORK/kdk_25G342.dmg" \
+            "https://github.com/dortania/KdkSupportPkg/releases/download/25G342/Kernel_Debug_Kit_26.7.3_build_25G342.dmg"
+          mkdir -p "$WORK/mnt-kdk"
+          hdiutil attach -readonly -nobrowse -mountpoint "$WORK/mnt-kdk" "$WORK/kdk_25G342.dmg"
+          KDK_PKG="$(find "$WORK/mnt-kdk" -maxdepth 2 -type f -name '*.pkg' | head -n1)"
+          pkgutil --expand-full "$KDK_PKG" "$WORK/kdk-exp"
+          hdiutil detach "$WORK/mnt-kdk"
+          rm -f "$WORK/kdk_25G342.dmg"
+          KDK_EXT="$(find "$WORK/kdk-exp" -maxdepth 6 -type d -path '*/System/Library/Extensions' | head -n1)"
+          KDK_DIR="$(cd "$KDK_EXT/../../.." && pwd)"
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$WORK/kdk-donors" --build 25G342
+          rm -rf "$WORK/kdk-exp"
+
+          # Create 26B8132 profile from 26B131 with updated kernel UUID/SHA256
+          cp -R "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131" "$WORK/profile-src-26B8132"
+          python3 - "$WORK/profile-src-26B8132" "$WORK/kernel_26B8132" <<'PY' | tee -a "$REPORT"
+          import hashlib, json, struct, sys
+          from pathlib import Path
+          pdir = Path(sys.argv[1])
+          kdata = Path(sys.argv[2]).read_bytes()
+          ksha = hashlib.sha256(kdata).hexdigest()
+          pos, ncmds = 32, struct.unpack_from('<I', kdata, 16)[0]
+          kuuid = None
+          for _ in range(ncmds):
+              cmd, sz = struct.unpack_from('<II', kdata, pos)
+              if cmd == 0x1b:
+                  kuuid = kdata[pos+8:pos+24].hex()
+                  break
+              pos += sz
+          print(f"Updating profile template to 26B8132 kernel sha256={ksha} uuid={kuuid}")
+          for jf in sorted(pdir.glob('*.json')):
+              obj = json.loads(jf.read_text())
+              if jf.name == 'profile.json':
+                  obj['userspace_build'] = '26B8132'
+                  obj['kernel']['uuid'] = kuuid
+                  obj['kernel']['sha256'] = ksha
+              elif jf.name == 'kc-recipe.json':
+                  obj['kernel_uuid'] = kuuid
+                  obj['kernel_sha256'] = ksha
+              elif 'kernel_sha256' in obj:
+                  obj['kernel_sha256'] = ksha
+              jf.write_text(json.dumps(obj, indent=2) + '\n')
+          # Recompute definition sha256s in profile.json
+          prof = json.loads((pdir / 'profile.json').read_text())
+          for name in list(prof['definitions'].keys()):
+              f = pdir / name
+              if f.is_file():
+                  prof['definitions'][name]['sha256'] = hashlib.sha256(f.read_bytes()).hexdigest()
+          (pdir / 'profile.json').write_text(json.dumps(prof, indent=2) + '\n')
+          PY
+
+          BOOT_KC="$WORK/bootstrap-BootKernelExtensions.kc"
+          python3 -I "$WORK/rgg/tools/make_bootstrap_kc.py" \
+            --kernel "$WORK/kernel_26B8132" \
+            --iosurface "$WORK/kdk-donors/IOSurface" \
+            --sandbox "$WORK/kdk-donors/Sandbox" \
+            --out "$BOOT_KC"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" complete-profile \
+            --profile "$WORK/profile-src-26B8132" \
+            --kernel "$WORK/kernel_26B8132" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+            --donor-sandbox "$WORK/kdk-donors/Sandbox" \
+            --donor-iosurface "$WORK/kdk-donors/IOSurface" \
+            --out "$WORK/profile-26B8132" 2>&1 | tee -a "$REPORT"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" commpage-kext \
+            --profile "$WORK/profile-26B8132" \
+            --kernel "$WORK/kernel_26B8132" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+            --donor-amfi "$WORK/kdk-donors/AppleMobileFileIntegrity" \
+            --donor-sandbox "$WORK/kdk-donors/Sandbox" \
+            --donor-endpoint "$WORK/kdk-donors/EndpointSecurity" \
+            --out "$WORK/commpage" 2>&1 | tee -a "$REPORT"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" build-repairs \
+            --capture "$WORK/profile-26B8132/early-vm.json" \
+            --boot-kc "$BOOT_KC" \
+            --commpage-artifact "$WORK/commpage" \
+            --output "$WORK/kernel_repair_efi" 2>&1 | tee -a "$REPORT"
+
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" profile \
+            --artifact "$WORK/kernel_repair_efi" \
+            --boot-kc "$BOOT_KC" \
+            --metadata-kc "$BOOT_KC" \
+            --abi-header "$WORK/commpage/build/commpage_abi.hpp" \
+            --output "$WORK/kernel_repair_binding" 2>&1 | tee -a "$REPORT"
+
+          python3 -I "$WORK/hao-patcher/tools/kc-binder/src/stage.py" "$WORK/kc-binder-stage"
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" bind \
+            --profile "$WORK/kernel_repair_binding/profile.json" \
+            --artifact "$WORK/kernel_repair_efi" \
+            --boot-kc "$BOOT_KC" \
+            --output "$WORK/row-bound" 2>&1 | tee -a "$REPORT"
+
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/kc_bind.py" \
+            --binder "$WORK/kc-binder-stage" \
+            --boot-kc "$BOOT_KC" \
+            --row "$WORK/kernel_repair_efi" \
+            --profile "$WORK/kernel_repair_binding/profile.json" \
+            --abi-header "$WORK/commpage/build/commpage_abi.hpp" \
+            --row-bound "$WORK/row-bound" \
+            --out "$WORK/kc-bound" \
+            --record "$WORK/kc-binder.json" 2>&1 | tee -a "$REPORT"
+
+          echo "=== KERNEL REPAIRS + INTELCOMMPAGE.KEXT + KC-BIND 100% PASSED FOR 26B8132! ===" | tee -a "$REPORT"
+          cp -R "$WORK/profile-26B8132" "$WORK/out/profile-26B8132"
+          cp "$WORK/kc-binder.json" "$WORK/out/kc-binder.json"
+
+      - name: Upload 26B8132 probe report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-26b8132-report
+          path: ${{ runner.temp }}/work/out/
+          retention-days: 7
