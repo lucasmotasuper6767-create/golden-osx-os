@@ -1,0 +1,498 @@
+name: Build GoldenGateKit for macOS 27.2.1 (26B8132 PROLED XDR)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-kit-26b8132:
+    runs-on: macos-latest
+    timeout-minutes: 55
+    steps:
+      - name: Check environment and disk space
+        run: |
+          sw_vers
+          xcrun clang --version | head -2
+          python3 --version
+          df -h
+
+      - name: Build GoldenGateKit-26B8132-macos.tar.gz and OpenCorePack
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/gg-26b8132"
+          OUT_DIR="$RUNNER_TEMP/artifacts"
+          rm -rf "$WORK" "$OUT_DIR"
+          mkdir -p "$WORK/downloads" "$OUT_DIR"
+
+          IPSW_26B8132="https://updates.cdn-apple.com/2026FallFCS/ca5a1489-416d-4d75-a33a-0214da765fd7/UniversalMac_27.2.1_26B8132_Restore.ipsw"
+          IPSW_26B131="https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw"
+
+          echo "==> 1. Checkout pinned repositories"
+          git clone --depth 1 https://github.com/tqmane/reims-golden-gate.git "$WORK/rgg"
+          PINS="$WORK/rgg/manifest/pins.json"
+
+          py_get() {
+            python3 - "$PINS" "$1" <<'PY'
+          import json, sys
+          d = json.loads(open(sys.argv[1], encoding='utf-8').read())
+          for part in sys.argv[2].split('.'):
+              d = d[part]
+          print(d)
+          PY
+          }
+
+          checkout_pinned() {
+            local url="$1" commit="$2" dest="$3"
+            git init -q "$dest"
+            git -C "$dest" remote add origin "$url"
+            git -C "$dest" fetch --depth=1 -q origin "$commit" || git -C "$dest" fetch -q origin "$commit"
+            git -C "$dest" checkout -q --detach FETCH_HEAD
+          }
+
+          REIMS_REPO="$(py_get sources.reims.repository)"
+          REIMS_COMMIT="$(py_get sources.reims.commit)"
+          PATCHER_REPO="$(py_get sources.hao_patcher.repository)"
+          PATCHER_COMMIT="$(py_get sources.hao_patcher.commit)"
+          RUNTIME_REPO="$(py_get sources.hao_runtime.repository)"
+          RUNTIME_COMMIT="$(py_get sources.hao_runtime.commit)"
+          RUNTIME_PUB_URL="$(py_get sources.hao_runtime.public_archive_url)"
+
+          checkout_pinned "$REIMS_REPO" "$REIMS_COMMIT" "$WORK/reims"
+          checkout_pinned "$PATCHER_REPO" "$PATCHER_COMMIT" "$WORK/hao-patcher"
+          checkout_pinned "$RUNTIME_REPO" "$RUNTIME_COMMIT" "$WORK/hao-runtime"
+
+          echo "==> 2. Build HaoExec.kext and hao-runtime"
+          bash "$WORK/hao-runtime/kext/build.sh" "$WORK/built-kexts" 13.0
+          [[ -d "$WORK/built-kexts/HaoExec.kext/Contents/MacOS" ]]
+          make -C "$WORK/hao-runtime" HAO_LIBDIR="/usr/lib/hao" -j4 all
+          mkdir -p "$WORK/hao-runtime-build-27"
+          cp -R "$WORK/hao-runtime/build/"* "$WORK/hao-runtime-build-27/"
+
+          echo "==> 3. Fetch open-source kexts, ipsw tool, and 26B131 public hao-runtime archive"
+          for k in Lilu RestrictEvents CryptexFixup; do
+            url="$(py_get "kexts.$k.url")"
+            file="$(py_get "kexts.$k.file")"
+            curl -fsSL --retry 3 -o "$WORK/downloads/$file" "$url"
+          done
+          curl -fsSL --retry 3 -o "$WORK/downloads/hao-runtime-26B131-public.tar.gz" "$RUNTIME_PUB_URL"
+          mkdir -p "$WORK/hao-pub-26B131"
+          tar -xzf "$WORK/downloads/hao-runtime-26B131-public.tar.gz" -C "$WORK/hao-pub-26B131" --strip-components=1
+
+          APPLE_TMP="$WORK/apple-tmp"
+          mkdir -p "$APPLE_TMP/mnt-sys" "$APPLE_TMP/mnt-os" "$APPLE_TMP/mnt-app" "$APPLE_TMP/mnt-ros" "$APPLE_TMP/mnt-ros131" "$APPLE_TMP/mnt-kdk"
+          cleanup_apple() {
+            for m in mnt-sys mnt-os mnt-app mnt-ros mnt-ros131 mnt-kdk; do
+              hdiutil detach -force "$APPLE_TMP/$m" >/dev/null 2>&1 || true
+            done
+          }
+          trap cleanup_apple EXIT
+
+          IPSW_TOOL_URL="$(py_get ipsw_tool.macos.url)"
+          curl -fsSL --retry 3 -o "$APPLE_TMP/ipsw.tar.gz" "$IPSW_TOOL_URL"
+          tar -xzf "$APPLE_TMP/ipsw.tar.gz" -C "$APPLE_TMP" ipsw
+          chmod +x "$APPLE_TMP/ipsw"
+          export PATH="$APPLE_TMP:$PATH"
+
+          echo "==> 4. Stream 26B8132 IPSW roles (filesystem, os, app, rosetta)"
+          for role in filesystem os app rosetta; do
+            python3 -I "$WORK/rgg/tools/stream_ipsw_role.py" \
+              --patcher "$WORK/hao-patcher" \
+              --ipsw "$IPSW_26B8132" \
+              --board k114cap \
+              --role "$role" \
+              --ipsw-tool "$APPLE_TMP/ipsw" \
+              --out "$APPLE_TMP/$role.dmg"
+          done
+          df -h
+
+          hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-sys" "$APPLE_TMP/filesystem.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-os" "$APPLE_TMP/os.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-app" "$APPLE_TMP/app.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros" "$APPLE_TMP/rosetta.dmg"
+
+          SYSROOT="$(find "$APPLE_TMP/mnt-sys" -maxdepth 3 -type d -name 'System' | head -n1 | xargs dirname)"
+          OSROOT="$(find "$APPLE_TMP/mnt-os" -maxdepth 3 -type d -name 'System' | head -n1 | xargs dirname)"
+          APPROOT="$(find "$APPLE_TMP/mnt-app" -maxdepth 3 -type d -name 'System' | head -n1 | xargs dirname)"
+          ROS_DSC="$(find "$APPLE_TMP/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
+          ROS_DIR="$(dirname "$ROS_DSC")"
+          SYS_KERN="$APPLE_TMP/kernel_26B8132"
+          cp "$SYSROOT/System/Library/Kernels/kernel" "$SYS_KERN"
+          echo "SYSROOT=$SYSROOT OSROOT=$OSROOT APPROOT=$APPROOT ROS_DSC=$ROS_DSC"
+          shasum -a 256 "$SYS_KERN"
+
+          echo "==> 5. Check hao/if interface units against 26B8132 x86_64 DSC (and remap UUIDs if needed)"
+          UNITS_26B131="$WORK/hao-pub-26B131/payload/root/usr/lib/hao/if"
+          UNITS_26B8132="$WORK/units-26B8132"
+          mkdir -p "$UNITS_26B8132"
+
+          set +e
+          python3 "$WORK/hao-runtime/tools/hao_ifunit.py" match "$UNITS_26B131" "$ROS_DSC" | tee "$OUT_DIR/units-match-initial.txt"
+          MATCH_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$MATCH_RC" -eq 0 ]]; then
+            echo "==> ALL 26B131 interface units ALREADY match 26B8132 DSC 100%!"
+            cp -R "$UNITS_26B131/"* "$UNITS_26B8132/"
+          else
+            echo "==> Some 26B131 unit UUIDs differ in 26B8132; streaming 26B131 rosetta.dmg to remap by install path..."
+            python3 -I "$WORK/rgg/tools/stream_ipsw_role.py" \
+              --patcher "$WORK/hao-patcher" \
+              --ipsw "$IPSW_26B131" \
+              --board j293ap \
+              --role rosetta \
+              --ipsw-tool "$APPLE_TMP/ipsw" \
+              --out "$APPLE_TMP/rosetta_26B131.dmg"
+            hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros131" "$APPLE_TMP/rosetta_26B131.dmg"
+            ROS_DSC_131="$(find "$APPLE_TMP/mnt-ros131" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
+
+            python3 - "$WORK/hao-runtime/tools" "$UNITS_26B131" "$ROS_DSC_131" "$ROS_DSC" "$UNITS_26B8132" <<'PY' | tee "$OUT_DIR/units-remap.txt"
+          import os, shutil, sys
+          from pathlib import Path
+          tools_dir, src_dir, dsc131_path, dsc8132_path, dst_dir = sys.argv[1:6]
+          sys.path.insert(0, tools_dir)
+          import hao_fat, hao_ifunit, hao_macho
+
+          def map_dsc(path):
+              c = hao_macho.Cache(path)
+              u2p, p2u = {}, {}
+              for p, _ in c.paths:
+                  try:
+                      im = c.image(p)
+                  except ValueError:
+                      continue
+                  if im and im.uuid and im.cputype == hao_fat.CPU_X86_64:
+                      u = im.uuid.lower()
+                      u2p.setdefault(u, p)
+                      p2u.setdefault(p, u)
+              return c.uuid, u2p, p2u
+
+          cu131, u2p131, p2u131 = map_dsc(dsc131_path)
+          cu8132, u2p8132, p2u8132 = map_dsc(dsc8132_path)
+          print(f"26B131 DSC UUID: {cu131} ({len(u2p131)} x86_64 images)")
+          print(f"26B8132 DSC UUID: {cu8132} ({len(u2p8132)} x86_64 images)")
+
+          src_p, dst_p = Path(src_dir), Path(dst_dir)
+          same, remapped, dropped = 0, 0, 0
+          for f in sorted(src_p.iterdir()):
+              if not f.is_file():
+                  continue
+              name = f.name
+              if len(name) == 32 and all(ch in '0123456789abcdef' for ch in name):
+                  if name in u2p8132:
+                      shutil.copy2(f, dst_p / name)
+                      same += 1
+                  else:
+                      lib_path = u2p131.get(name)
+                      new_uuid = p2u8132.get(lib_path) if lib_path else None
+                      if new_uuid:
+                          # Rewrite unit header UUID while keeping all typed symbol records
+                          _, recs = hao_ifunit.read(f.read_bytes(), name)
+                          raw_new = hao_ifunit.build(new_uuid, {r[0]: r[1:] for r in recs})
+                          (dst_p / new_uuid).write_bytes(raw_new)
+                          remapped += 1
+                      else:
+                          print(f"  DROPPED unit {name} (path={lib_path!r} not in 26B8132 DSC)")
+                          dropped += 1
+              else:
+                  # Copy thunk libraries (*.thunks) and any non-unit support files
+                  shutil.copy2(f, dst_p / name)
+          print(f"Interface units summary: same={same}, remapped={remapped}, dropped={dropped}, total={same+remapped}")
+          PY
+            hdiutil detach -force "$APPLE_TMP/mnt-ros131"
+            rm -f "$APPLE_TMP/rosetta_26B131.dmg"
+            python3 "$WORK/hao-runtime/tools/hao_ifunit.py" match "$UNITS_26B8132" "$ROS_DSC" | tee "$OUT_DIR/units-match-final.txt"
+          fi
+
+          echo "==> 6. Build hao-runtime-26B8132 payload and sanitized public archive"
+          mkdir -p "$WORK/async"
+          cp "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/libhao_async_contract.dylib" \
+             "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/async-contract.json" "$WORK/async/"
+
+          UV="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('units_version') or '')" "$WORK/hao-pub-26B131/payload/payload-manifest.json")"
+          mkdir -p "$WORK/hao-26B8132"
+          "$WORK/hao-runtime/tools/hao-image-payload" \
+            --cryptex "OS=$OSROOT" \
+            --cryptex "App=$APPROOT" \
+            --source "$WORK/hao-runtime" \
+            --x86-cache "$ROS_DIR" \
+            --units "$UNITS_26B8132" ${UV:+--units-version "$UV"} \
+            --async-provider "$WORK/async" \
+            "$WORK/hao-26B8132/payload" "$SYSROOT"
+
+          python3 -I "$WORK/hao-runtime/tools/hao-public-archive" "$WORK/hao-26B8132"
+          RUNTIME_PUB_26B8132="$(echo "$WORK/hao-26B8132"/hao-runtime-*-public.tar.gz)"
+          echo "Built sanitized public runtime archive: $RUNTIME_PUB_26B8132"
+          ls -lh "$RUNTIME_PUB_26B8132"
+          cp "$WORK/hao-26B8132/GENERATE.md" "$OUT_DIR/GENERATE-26B8132.md"
+
+          # Free filesystem/os/app DMGs now that hao-runtime-26B8132 is built
+          hdiutil detach -force "$APPLE_TMP/mnt-sys"
+          hdiutil detach -force "$APPLE_TMP/mnt-os"
+          hdiutil detach -force "$APPLE_TMP/mnt-app"
+          rm -f "$APPLE_TMP/filesystem.dmg" "$APPLE_TMP/os.dmg" "$APPLE_TMP/app.dmg"
+
+          echo "==> 7. Derive WindowServer filter profile for 26B8132 and build all ours artifacts"
+          WS_PROFILES="$WORK/hao-patcher/patches/golden-gate-windowserver-filter/src/profiles.h"
+          python3 -I "$WORK/hao-patcher/patches/golden-gate-windowserver-filter/src/derive.py" \
+            --build 26B8132 --dsc "$ROS_DSC" | tee "$OUT_DIR/ws-derive-26B8132.txt"
+          python3 - "$WS_PROFILES" "$OUT_DIR/ws-derive-26B8132.txt" <<'PY'
+          import re, sys
+          from pathlib import Path
+          ph = Path(sys.argv[1])
+          derived = Path(sys.argv[2]).read_text()
+          existing = ph.read_text()
+          to_add = []
+          for ln in derived.splitlines():
+              ln = ln.strip()
+              if ln.startswith(('SKYLIGHT_PROFILE(', 'QUARTZCORE_PROFILE(')):
+                  m = re.search(r'// ([0-9A-F-]{36})$', ln)
+                  if m and m.group(1) in existing:
+                      print(f"  WindowServer profile UUID {m.group(1)} already supported in profiles.h!")
+                  else:
+                      to_add.append(ln)
+          if to_add:
+              ph.write_text(existing.rstrip() + '\n' + '\n'.join(to_add) + '\n')
+              print("  Appended new 26B8132 WindowServer profiles:", len(to_add))
+          PY
+
+          BUILD_STORE="$WORK/ours-artifacts"
+          mkdir -p "$BUILD_STORE/display_state_shim" "$BUILD_STORE/ws" "$BUILD_STORE/cs" "$BUILD_STORE/codeid" "$BUILD_STORE/ripatch" "$BUILD_STORE/oclp_source"
+          python3 -I "$WORK/hao-patcher/tools/display-state-shim/display-state-shim" --out "$BUILD_STORE/display_state_shim/built"
+          python3 -I "$WORK/hao-patcher/patches/golden-gate-windowserver-filter/make" "$BUILD_STORE/ws"
+          python3 -I "$WORK/hao-patcher/patches/golden-gate-corespotlight-compat/make" "$BUILD_STORE/cs"
+          python3 - "$WORK/hao-patcher/patches/golden-gate-userspace/src/corewifi" "$BUILD_STORE/corewifi" <<'PY'
+          import runpy, sys
+          from pathlib import Path
+          mod = runpy.run_path(str(Path(sys.argv[1]) / 'make'))
+          out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
+          mod['build'](out)
+          PY
+          python3 -I "$WORK/hao-patcher/patches/golden-gate-userspace/src/codeid/make" "$BUILD_STORE/codeid" --hao-runtime "$WORK/hao-runtime"
+          python3 -I "$WORK/hao-patcher/pipeline/unpack/pristine-tools/build-fl" "$BUILD_STORE/fl"
+          python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" ripatch "$BUILD_STORE/ripatch/built"
+          python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" oclp-source-rebuild "$BUILD_STORE/oclp_source/built" --upstream "https://github.com/dortania/OpenCore-Legacy-Patcher"
+
+          echo "==> 8. Add 26B8132 profile, recipes, and locks to hao-patcher + build IntelCommpage.kext & kernel repairs"
+          cp -R "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131" "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B8132"
+          cp "$WORK/hao-patcher/tools/kc-binder/recipes/26B131.json" "$WORK/hao-patcher/tools/kc-binder/recipes/26B8132.json"
+          cp -R "$WORK/hao-patcher/pipeline/inputs/golden/26B131" "$WORK/hao-patcher/pipeline/inputs/golden/26B8132"
+          cp "$WORK/hao-patcher/pipeline/assemblies/generic-26B131.json" "$WORK/hao-patcher/pipeline/assemblies/generic-26B8132.json"
+          if [[ -f "$WORK/hao-patcher/tools/shared-cache/features/fold-in-26B131.json" ]]; then
+            cp "$WORK/hao-patcher/tools/shared-cache/features/fold-in-26B131.json" "$WORK/hao-patcher/tools/shared-cache/features/fold-in-26B8132.json"
+          fi
+
+          python3 - "$WORK/hao-patcher" "$SYS_KERN" "$WORK/hao-26B8132/payload/payload-manifest.json" <<'PY'
+          import hashlib, json, struct, sys
+          from pathlib import Path
+          hp = Path(sys.argv[1])
+          kdata = Path(sys.argv[2]).read_bytes()
+          ksha = hashlib.sha256(kdata).hexdigest()
+          pos, ncmds = 32, struct.unpack_from('<I', kdata, 16)[0]
+          kuuid = None
+          for _ in range(ncmds):
+              cmd, sz = struct.unpack_from('<II', kdata, pos)
+              if cmd == 0x1b:
+                  kuuid = kdata[pos+8:pos+24].hex()
+                  break
+              pos += sz
+
+          pdir = hp / 'tools/kernel-fixes/profiles/26B8132'
+          for jf in sorted(pdir.glob('*.json')):
+              obj = json.loads(jf.read_text())
+              if jf.name == 'profile.json':
+                  obj['userspace_build'] = '26B8132'
+                  obj['kernel']['uuid'] = kuuid
+                  obj['kernel']['sha256'] = ksha
+              elif jf.name == 'kc-recipe.json':
+                  obj['kernel_uuid'] = kuuid
+                  obj['kernel_sha256'] = ksha
+              elif 'kernel_sha256' in obj:
+                  obj['kernel_sha256'] = ksha
+              jf.write_text(json.dumps(obj, indent=2) + '\n')
+          prof = json.loads((pdir / 'profile.json').read_text())
+          for name in list(prof['definitions'].keys()):
+              f = pdir / name
+              if f.is_file():
+                  prof['definitions'][name]['sha256'] = hashlib.sha256(f.read_bytes()).hexdigest()
+          (pdir / 'profile.json').write_text(json.dumps(prof, indent=2) + '\n')
+
+          # Update kc-binder recipe for 26B8132
+          rec_p = hp / 'tools/kc-binder/recipes/26B8132.json'
+          rec = json.loads(rec_p.read_text())
+          rec['kc_recipe']['path'] = 'tools/kernel-fixes/profiles/26B8132/kc-recipe.json'
+          rec['kc_recipe']['sha256'] = hashlib.sha256((pdir / 'kc-recipe.json').read_bytes()).hexdigest()
+          rec['kernel']['uuid'] = kuuid
+          rec['kernel']['sha256'] = ksha
+          rec_p.write_text(json.dumps(rec, indent=2) + '\n')
+
+          # Update assembly generic-26B8132.json
+          asm_p = hp / 'pipeline/assemblies/generic-26B8132.json'
+          asm = json.loads(asm_p.read_text())
+          asm['golden_build'] = '26B8132'
+          asm['repo'] = 'store/images/generic-26B8132'
+          asm_p.write_text(json.dumps(asm, indent=2) + '\n')
+
+          # Update lock comment in pipeline/inputs/golden/26B8132/hao_runtime to check os_build=26B8132 + new manifest_sha256
+          pm_sha = hashlib.sha256(Path(sys.argv[3]).read_bytes()).hexdigest()
+          hr_lock = hp / 'pipeline/inputs/golden/26B8132/hao_runtime'
+          hr_lock.write_text(
+              f"# hao runtime payload for 26B8132 PROLED XDR\n"
+              f"# hash: without root/usr/lib/hao/aot\n"
+              f"# check: payload os_build=26B8132 layout_version=1 manifest_sha256={pm_sha}\n"
+              f"- store/artifacts/hao-runtime/payload\n"
+          )
+          # Update darwin27_kernel lock comment
+          dk_lock = hp / 'pipeline/inputs/golden/26B8132/darwin27_kernel'
+          dk_lock.write_text(
+              f"# Golden Gate (26B8132) x86_64 kernel\n"
+              f"{ksha} store/artifacts/kernel-foundation-26B8132/payload/kernel\n"
+          )
+          PY
+
+          KDK_URL="$(py_get golden_gate.donor_kdk_url)"
+          curl -fsSL --retry 3 -o "$APPLE_TMP/kdk.dmg" "$KDK_URL"
+          hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
+          KDK_PKG="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 2 -type f -name '*.pkg' | head -n1)"
+          pkgutil --expand-full "$KDK_PKG" "$APPLE_TMP/kdk-exp"
+          hdiutil detach -force "$APPLE_TMP/mnt-kdk"
+          rm -f "$APPLE_TMP/kdk.dmg"
+          KDK_EXT="$(find "$APPLE_TMP/kdk-exp" -maxdepth 6 -type d -path '*/System/Library/Extensions' | head -n1)"
+          KDK_DIR="$(cd "$KDK_EXT/../../.." && pwd)"
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
+          rm -rf "$APPLE_TMP/kdk-exp"
+
+          BOOT_KC="$APPLE_TMP/bootstrap-BootKernelExtensions.kc"
+          python3 -I "$WORK/rgg/tools/make_bootstrap_kc.py" \
+            --kernel "$SYS_KERN" \
+            --iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
+            --sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+            --out "$BOOT_KC"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" complete-profile \
+            --profile "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B8132" \
+            --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+            --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+            --donor-iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
+            --out "$APPLE_TMP/profile-26B8132"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" commpage-kext \
+            --profile "$APPLE_TMP/profile-26B8132" \
+            --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+            --donor-amfi "$APPLE_TMP/kdk-donors/AppleMobileFileIntegrity" \
+            --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+            --donor-endpoint "$APPLE_TMP/kdk-donors/EndpointSecurity" \
+            --out "$BUILD_STORE/commpage"
+
+          python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" build-repairs \
+            --capture "$APPLE_TMP/profile-26B8132/early-vm.json" \
+            --boot-kc "$BOOT_KC" \
+            --commpage-artifact "$BUILD_STORE/commpage" \
+            --output "$BUILD_STORE/kernel_repair_efi"
+
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" profile \
+            --artifact "$BUILD_STORE/kernel_repair_efi" \
+            --boot-kc "$BOOT_KC" \
+            --metadata-kc "$BOOT_KC" \
+            --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+            --output "$BUILD_STORE/kernel_repair_binding"
+
+          # Self-verify both kc_bind modes
+          python3 -I "$WORK/hao-patcher/tools/kc-binder/src/stage.py" "$APPLE_TMP/kc-binder-stage"
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" bind \
+            --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+            --artifact "$BUILD_STORE/kernel_repair_efi" \
+            --boot-kc "$BOOT_KC" \
+            --output "$APPLE_TMP/row-bound"
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/kc_bind.py" \
+            --binder "$APPLE_TMP/kc-binder-stage" \
+            --boot-kc "$BOOT_KC" \
+            --row "$BUILD_STORE/kernel_repair_efi" \
+            --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+            --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+            --row-bound "$APPLE_TMP/row-bound" \
+            --out "$APPLE_TMP/kc-bound" \
+            --record "$OUT_DIR/kc-binder-26B8132.json"
+          python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/kc_bind.py" \
+            --binder "$APPLE_TMP/kc-binder-stage" \
+            --boot-kc "$BOOT_KC" \
+            --row "$BUILD_STORE/kernel_repair_efi" \
+            --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+            --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+            --row-bound "" \
+            --out "$APPLE_TMP/kc-bound-only" \
+            --record "$OUT_DIR/kc-binder-only-26B8132.json"
+
+          rm -f "$BUILD_STORE/kernel_repair_binding/build.json"
+          COMMPAGE_ABI_KEEP="$WORK/commpage_abi.hpp"
+          cp "$BUILD_STORE/commpage/build/commpage_abi.hpp" "$COMMPAGE_ABI_KEEP"
+          rm -rf "$BUILD_STORE/commpage"
+          mkdir -p "$BUILD_STORE/commpage/build"
+          cp "$COMMPAGE_ABI_KEEP" "$BUILD_STORE/commpage/build/commpage_abi.hpp"
+
+          cleanup_apple
+          trap - EXIT
+          rm -rf "$APPLE_TMP"
+
+          echo "==> 9. Stage GoldenGateKit-26B8132-macos.tar.gz (zero proprietary Apple files)"
+          KIT="$WORK/kit"
+          mkdir -p "$KIT/hao-patcher" "$KIT/hao-runtime" "$KIT/hao-runtime-tools/bin/front" "$KIT/hao-runtime-tools/lib" "$KIT/hao-runtime-tools/tools" "$KIT/reims-graphics/kexts" "$KIT/downloads" "$KIT/ours/hao_runtime_public"
+
+          rsync -a --exclude='.git' --exclude='store' "$WORK/hao-patcher/" "$KIT/hao-patcher/"
+          printf '{"commit": "%s", "source": "%s"}\n' "$PATCHER_COMMIT" "$PATCHER_REPO" > "$KIT/hao-patcher/.hao-source"
+
+          rsync -a --exclude='.git' --exclude='build' --exclude='build-27' "$WORK/hao-runtime/" "$KIT/hao-runtime/"
+          ditto --norsrc --noextattr --noacl "$WORK/built-kexts/HaoExec.kext" "$KIT/hao-runtime/prebuilt/HaoExec.kext"
+
+          for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib hao hao-stub; do
+            [[ -f "$WORK/hao-runtime-build-27/$f" ]] && cp -p "$WORK/hao-runtime-build-27/$f" "$KIT/hao-runtime-tools/bin/$f"
+          done
+          if [[ -f "$WORK/hao-runtime-build-27/front/stub.o" ]]; then
+            cp -p "$WORK/hao-runtime-build-27/front/stub.o" "$KIT/hao-runtime-tools/bin/front/stub.o"
+            cp -p "$WORK/hao-runtime-build-27/front/stub.o" "$KIT/hao-runtime-tools/bin/stub.o"
+          fi
+          rsync -a --exclude='__pycache__' "$WORK/hao-runtime/tools/" "$KIT/hao-runtime-tools/tools/"
+          [[ -f "$WORK/rgg/tools/guest-tools-agent.py" ]] && install -m 0755 "$WORK/rgg/tools/guest-tools-agent.py" "$KIT/hao-runtime-tools/guest-tools-agent.py"
+
+          tar -xzf "$RUNTIME_PUB_26B8132" -C "$KIT/ours/hao_runtime_public" --strip-components=1
+          cp -R "$BUILD_STORE/"* "$KIT/ours/"
+
+          cp "$WORK/reims/firmware/prebuilt/ReimsGraphics.rom" "$KIT/reims-graphics/ReimsGraphics.rom"
+          cp "$WORK/reims/guest/prebuilt/set.toml" "$KIT/reims-graphics/set.toml"
+          for gk in Graft.kext ReimsGraphics.kext RgfxGate.kext; do
+            ditto --norsrc --noextattr --noacl "$WORK/reims/guest/prebuilt/$gk" "$KIT/reims-graphics/kexts/$gk"
+          done
+          python3 -I "$WORK/rgg/tools/rgfx_pointer_fix.py" --kexts-dir "$KIT/reims-graphics/kexts"
+          cp "$WORK/rgg/tools/rgfx_pointer_fix.py" "$KIT/reims-graphics/rgfx_pointer_fix.py"
+          cp "$WORK/downloads/"*.zip "$KIT/downloads/"
+
+          # Write 26B8132 pins.json into kit
+          python3 - "$PINS" "$KIT/pins.json" "$IPSW_26B8132" <<'PY'
+          import json, sys
+          pins = json.loads(open(sys.argv[1], encoding='utf-8').read())
+          pins['id'] = pins['id'] + '-26B8132'
+          pins['golden_gate']['build'] = '26B8132'
+          pins['golden_gate']['ipsw_file'] = 'UniversalMac_27.2.1_26B8132_Restore.ipsw'
+          pins['golden_gate']['ipsw_url'] = sys.argv[3]
+          pins['golden_gate']['ipsw_sha256'] = ''
+          pins['golden_gate']['board'] = 'k114cap'
+          with open(sys.argv[2], 'w', encoding='utf-8') as f:
+              json.dump(pins, f, indent=2)
+              f.write('\n')
+          PY
+
+          if find "$KIT" -iname 'apfs.efi' -o -iname '*.ipsw' -o -iname 'BootKernelExtensions*' -o -iname 'InstallAssistant*' -o -iname '*.dmg' | grep -q .; then
+            echo "Refusing to package proprietary Apple files!" >&2
+            exit 1
+          fi
+
+          tar -C "$KIT" -czf "$OUT_DIR/GoldenGateKit-26B8132-macos.tar.gz" .
+          (cd "$OUT_DIR" && shasum -a 256 GoldenGateKit-26B8132-macos.tar.gz > GoldenGateKit-26B8132-macos.tar.gz.sha256)
+          ls -lh "$OUT_DIR"
+
+      - name: Upload GoldenGateKit-26B8132 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldenGateKit-26B8132
+          path: ${{ runner.temp }}/artifacts/
+          compression-level: 0
+          retention-days: 14
