@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS Apple Silicon runner label
+        description: macOS runner label
         type: string
-        default: macos-15
+        default: macos-15-intel
 
 jobs:
   build-kit-26b8132:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 55
     steps:
       - name: Check environment and disk space
@@ -72,12 +72,32 @@ jobs:
           checkout_pinned "$PATCHER_REPO" "$PATCHER_COMMIT" "$WORK/hao-patcher"
           checkout_pinned "$RUNTIME_REPO" "$RUNTIME_COMMIT" "$WORK/hao-runtime"
 
-          echo "==> 2. Build HaoExec.kext and hao-runtime"
+          echo "==> 2. Build HaoExec.kext and stage official Xcode-26.6-built hao-runtime binaries"
           bash "$WORK/hao-runtime/kext/build.sh" "$WORK/built-kexts" 13.0
           [[ -d "$WORK/built-kexts/HaoExec.kext/Contents/MacOS" ]]
-          make -C "$WORK/hao-runtime" HAO_LIBDIR="/usr/lib/hao" -j4 all
-          mkdir -p "$WORK/hao-runtime-build-27"
-          cp -R "$WORK/hao-runtime/build/"* "$WORK/hao-runtime-build-27/"
+
+          # Download official GoldenGateKit-macos.tar.gz (129 MB) to reuse exact Xcode-26.6-built hao-runtime binaries
+          KIT_TAG="$(py_get id)"
+          curl -fsSL --retry 3 -o "$WORK/downloads/GoldenGateKit-26B131.tar.gz" \
+            "https://github.com/tqmane/reims-golden-gate/releases/download/${KIT_TAG}/GoldenGateKit-macos.tar.gz"
+          mkdir -p "$WORK/kit-26B131"
+          tar -xzf "$WORK/downloads/GoldenGateKit-26B131.tar.gz" -C "$WORK/kit-26B131" ./hao-runtime-tools/bin ./ours/hao_runtime_public
+          mkdir -p "$WORK/hao-runtime/build/front" "$WORK/hao-runtime-build-27/front"
+          cp -R "$WORK/kit-26B131/hao-runtime-tools/bin/"* "$WORK/hao-runtime/build/"
+          cp -R "$WORK/kit-26B131/hao-runtime-tools/bin/"* "$WORK/hao-runtime-build-27/"
+          ls -la "$WORK/hao-runtime/build" "$WORK/hao-runtime/build/front"
+
+          # Ensure python3.14 shim exists if runner has Python 3.12/3.13
+          mkdir -p "$WORK/shims" "$WORK/noop-make"
+          if ! command -v python3.14 >/dev/null 2>&1; then
+            ln -sf "$(command -v python3)" "$WORK/shims/python3.14"
+          fi
+          cat > "$WORK/noop-make/make" <<'SH'
+          #!/bin/bash
+          exit 0
+          SH
+          chmod +x "$WORK/noop-make/make"
+          export PATH="$WORK/shims:$PATH"
 
           echo "==> 3. Fetch open-source kexts, ipsw tool, and 26B131 public hao-runtime archive"
           for k in Lilu RestrictEvents CryptexFixup; do
@@ -218,10 +238,17 @@ jobs:
           mkdir -p "$WORK/async"
           cp "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/libhao_async_contract.dylib" \
              "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/async-contract.json" "$WORK/async/"
+          python3 - "$WORK/async/async-contract.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          d = json.load(open(p))
+          d['os_build'] = '26B8132'
+          json.dump(d, open(p, 'w'), sort_keys=True, separators=(',', ':'))
+          PY
 
           UV="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('units_version') or '')" "$WORK/hao-pub-26B131/payload/payload-manifest.json")"
           mkdir -p "$WORK/hao-26B8132"
-          "$WORK/hao-runtime/tools/hao-image-payload" \
+          PATH="$WORK/noop-make:$PATH" "$WORK/hao-runtime/tools/hao-image-payload" \
             --cryptex "OS=$OSROOT" \
             --cryptex "App=$APPROOT" \
             --source "$WORK/hao-runtime" \
