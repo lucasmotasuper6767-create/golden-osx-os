@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GoldenOSX-OS Wayland Kiosk Session (cage + ultra-light foot terminal -> golden-tui)
+# GoldenOSX-OS v1.5.0 Wayland Kiosk Session (cage + refined foot terminal -> golden-tui)
 set -u
 
 UID_NUM="$(id -u)"
@@ -42,13 +42,35 @@ if command -v wpctl >/dev/null 2>&1; then
     wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 1.35 >/dev/null 2>&1 || true
 fi
 
-# Launch cage Wayland compositor hosting our lightweight foot terminal + GoldenOSX-OS TUI
+# Pick the cleanest modern monospace font installed on the system
+PICK_FONT="DejaVu Sans Mono:size=11.5"
+if command -v fc-list >/dev/null 2>&1; then
+    for cand in "JetBrains Mono" "Fira Code" "Cascadia Mono" "Ubuntu Mono" "Noto Sans Mono" "Liberation Mono" "DejaVu Sans Mono"; do
+        if fc-list : family 2>/dev/null | grep -qi "^${cand}$"; then
+            PICK_FONT="${cand}:size=11.5"
+            break
+        fi
+    done
+fi
+
+# Launch cage Wayland compositor hosting our refined Obsidian + Champagne Gold foot terminal
 if command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1; then
     cage -s -- foot \
-        -f "DejaVu Sans Mono:size=11" \
-        -o colors.background=0d1117 \
+        -f "$PICK_FONT" \
+        -o dpi-aware=yes \
+        -o pad=26x18 \
+        -o colors.background=0b0e14 \
         -o colors.foreground=e6edf3 \
-        -o pad=14x10 \
+        -o colors.regular0=161b22 \
+        -o colors.regular1=f87171 \
+        -o colors.regular2=34d399 \
+        -o colors.regular3=e5c07b \
+        -o colors.regular4=38bdf8 \
+        -o colors.regular5=c084fc \
+        -o colors.regular6=22d3ee \
+        -o colors.regular7=e6edf3 \
+        -o colors.bright0=64748b \
+        -o cursor.color="0b0e14 e5c07b" \
         /opt/golden-osx/bin/golden-tui 2>/tmp/cage.log
     rc=$?
     if [ "$rc" -ne 0 ]; then

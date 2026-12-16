@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# GoldenOSX-OS low-RAM + KVM + reims-vgpu udmabuf host tuning
+# GoldenOSX-OS v1.5.0 — Low-RAM + KVM + ntfs3 + reims-vgpu udmabuf host tuning
 set -u
 
-# 1. Load kernel modules for KVM + zero-copy GPU DMA-BUF + MSR + zram
-for mod in kvm kvm_intel kvm_amd udmabuf msr zram; do
+# 1. Load kernel modules for KVM + zero-copy GPU DMA-BUF + MSR + zram + native in-kernel ntfs3
+for mod in kvm kvm_intel kvm_amd udmabuf msr zram ntfs3; do
     modprobe "$mod" 2>/dev/null || true
 done
 
@@ -24,6 +24,13 @@ fi
 if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then
     echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
 fi
+
+# 4b. Low-latency VM dirty writeback + scheduler tuning (reduces disk micro-freezes in macOS)
+sysctl -w vm.dirty_background_ratio=5 >/dev/null 2>&1 || true
+sysctl -w vm.dirty_ratio=15 >/dev/null 2>&1 || true
+sysctl -w vm.dirty_expire_centisecs=500 >/dev/null 2>&1 || true
+sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+sysctl -w kernel.sched_autogroup_enabled=0 >/dev/null 2>&1 || true
 
 # 5. Setup compressed zram swap (50% of physical RAM with zstd, zero SSD wear)
 if [ ! -e /dev/zram0 ] || ! swapon --show | grep -q '/dev/zram0'; then
