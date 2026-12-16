@@ -2,15 +2,27 @@ name: Build GoldenGateKit for macOS 27.2.1 (26B8132 PROLED XDR)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS Apple Silicon runner label
+        type: string
+        default: macos-15
 
 jobs:
   build-kit-26b8132:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 55
     steps:
       - name: Check environment and disk space
         run: |
           sw_vers
+          uname -m
+          ls -d /Applications/Xcode*.app || true
+          XCODE26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n1 || true)"
+          if [[ -n "$XCODE26" ]]; then
+            echo "Selecting $XCODE26"
+            sudo xcode-select -s "$XCODE26"
+          fi
           xcrun clang --version | head -2
           python3 --version
           df -h
