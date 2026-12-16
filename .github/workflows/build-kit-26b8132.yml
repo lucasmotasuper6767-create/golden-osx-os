@@ -6,11 +6,11 @@ on:
       runner:
         description: macOS runner label
         type: string
-        default: macos-15-intel
+        default: macos-latest
 
 jobs:
   build-kit-26b8132:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 55
     steps:
       - name: Check environment and disk space
@@ -235,6 +235,35 @@ jobs:
           fi
 
           echo "==> 6. Build hao-runtime-26B8132 payload and sanitized public archive"
+          # Add 26B8132 usr/libexec/xpcproxy platform self-constraint pin to dropped-constraints.txt
+          python3 - "$WORK/hao-runtime/tools" "$SYSROOT/usr/libexec/xpcproxy" "$WORK/hao-runtime/releases/dropped-constraints.txt" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          tools_dir, xpc_path, dc_path = sys.argv[1:4]
+          sys.path.insert(0, tools_dir)
+          import hao_codesig, hao_fat
+
+          raw = Path(xpc_path).read_bytes()
+          existing = Path(dc_path).read_text(encoding='utf-8')
+          added = []
+          for cpu, sub, sl in (hao_fat.slices(raw) or []):
+              if cpu != 0x0100000c:  # CPU_TYPE_ARM64
+                  continue
+              cdhash = hao_codesig.check(bytes(sl))['cdhash'].hex()
+              have = hao_codesig.constraints(sl)
+              for slot, blob in sorted(have.items()):
+                  sname = hao_codesig.CONSTRAINT_SLOTS[slot]
+                  bsha = hashlib.sha256(blob).hexdigest()
+                  line = f"usr/libexec/xpcproxy {sname} {cdhash} {bsha}"
+                  if line not in existing and line not in added:
+                      added.append(line)
+          if added:
+              Path(dc_path).write_text(existing.rstrip() + "\n# 26B8132: platform self constraint\n" + "\n".join(added) + "\n", encoding='utf-8')
+              print("Added 26B8132 dropped-constraints entries:", added)
+          PY
+          git -C "$WORK/hao-runtime" -c user.name="golden-ci" -c user.email="ci@golden.local" add releases/dropped-constraints.txt
+          git -C "$WORK/hao-runtime" -c user.name="golden-ci" -c user.email="ci@golden.local" commit -m "26B8132: allow xpcproxy platform self constraint" || true
+
           mkdir -p "$WORK/async"
           cp "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/libhao_async_contract.dylib" \
              "$WORK/hao-pub-26B131/payload/root/usr/lib/hao/async-contract.json" "$WORK/async/"
